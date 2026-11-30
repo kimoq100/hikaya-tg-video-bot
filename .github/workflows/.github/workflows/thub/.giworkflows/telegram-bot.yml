@@ -1,0 +1,50 @@
+name: telegram-bot
+
+# Keeps the Telegram downloader bot running on GitHub's free public-repo runners.
+# A run lives up to 5h50m; a new run is queued every 3 hours and waits behind the
+# running one (concurrency), so hand-offs are seconds and coverage is continuous.
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run the bot (auto-restart on crash)
+        env:
+          PYTHONUNBUFFERED: "1"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MAX_MB: "45"
+          MAX_DURATION_MIN: "20"
+        run: |
+          while true; do
+            python -m bot.bot
+            echo "bot exited with code $?; restarting in 5s"
+            sleep 5
+          done
