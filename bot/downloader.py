@@ -375,6 +375,8 @@ def _probe_sync(url: str) -> dict:
         "heights": heights,
         "size": size,
         "uploader": info.get("uploader"),
+        "description": (info.get("description") or "").strip(),
+        "tags": [t for t in (info.get("tags") or []) if isinstance(t, str)][:30],
     }
 
 

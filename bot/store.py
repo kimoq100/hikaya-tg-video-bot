@@ -46,6 +46,7 @@ FEATURES: dict[str, tuple[str, bool]] = {
     "thumbnail": ("صورة الغلاف", True),
     "video_info": ("معلومات الفيديو", True),
     "history": ("سجل التحميلات", True),
+    "caption": ("نسخ وصف الفيديو", True),
     "trim": ("قص الفيديو", False),
     "compress": ("ضغط الفيديو", False),
     "frame_extract": ("استخراج صورة من الفيديو", False),
@@ -105,12 +106,12 @@ class Store:
         self._settings: dict[str, Any] = dict(DEFAULT_SETTINGS)
         self._features: dict[str, bool] = {k: v[1] for k, v in FEATURES.items()}
         self._platforms: dict[str, bool] = {k: True for k in PLATFORMS}
-        self._loaded = 0.0
+        self._loaded: Optional[float] = None
         self._banned: set[int] = set()
 
     # ---------- cached configuration ----------
     async def refresh(self, force: bool = False) -> None:
-        if not force and time.monotonic() - self._loaded < self.CACHE_TTL:
+        if not force and self._loaded is not None and time.monotonic() - self._loaded < self.CACHE_TTL:
             return
         self._loaded = time.monotonic()  # avoid hammering the DB when it is down
         try:

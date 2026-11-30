@@ -53,6 +53,8 @@ def main_menu(store_: storemod.Store | None = None, features: dict | None = None
     if row:
         rows.append(row)
     row = []
+    if f.get("caption", True):
+        rows.append([Btn("📝 نسخ الوصف", callback_data="menu:caption")])
     if f.get("history", True):
         row.append(Btn("📚 تحميلاتي", callback_data="hist:0"))
     row.append(Btn("👤 حسابي", callback_data="menu:me"))
@@ -198,9 +200,117 @@ async def cmd_mydownloads(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         reply_markup=Kb([nav]) if nav else None)
 
 
+HASHTAG_RE = __import__("re").compile(r"#[^\s#.,;:!?()\[\]{}\"']+", __import__("re").UNICODE)
+CHUNK = 3500  # well under Telegram's 4096-char message limit even after HTML escaping
+
+
+def split_text(text: str, size: int = CHUNK) -> list[str]:
+    """Split so each part, AFTER HTML escaping, still fits one message."""
+    def esc(x: str) -> int:
+        return len(html.escape(x))
+
+    parts: list[str] = []
+    cur = ""
+    for line in text.split("\n"):
+        while esc(line) > size:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            cut = len(line)
+            while esc(line[:cut]) > size:
+                cut = int(cut * 0.8)
+            parts.append(line[:cut])
+            line = line[cut:]
+        if cur and esc(cur) + esc(line) + 1 > size:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+def build_caption_messages(info: dict) -> list[str]:
+    """Return ready-to-send HTML messages: each text block in <code> so a tap copies it."""
+    title = (info.get("title") or "").strip()
+    desc = (info.get("description") or "").strip()
+    main = desc if desc else title
+    tags = []
+    for t in HASHTAG_RE.findall(f"{title}\n{desc}"):
+        if t not in tags:
+            tags.append(t)
+    for t in info.get("tags") or []:
+        t = "#" + t.strip().lstrip("#").replace(" ", "_")
+        if len(t) > 1 and t not in tags:
+            tags.append(t)
+    if not main:
+        return []
+    out = []
+    parts = split_text(main)
+    for i, part in enumerate(parts):
+        head = "📝 <b>الوصف</b>" + (f" ({i + 1}/{len(parts)})" if len(parts) > 1 else "") + " · اضغط على النص لنسخه\n"
+        out.append(head + f"<code>{html.escape(part)}</code>")
+    if title and desc and title != desc:
+        out.insert(0, "🏷️ <b>العنوان</b>\n" + f"<code>{html.escape(title[:1500])}</code>")
+    if tags:
+        out.append("#️⃣ <b>الهاشتاجات</b>\n" + f"<code>{html.escape(' '.join(tags)[:3500])}</code>")
+    if len(out) > 8:
+        out = out[:7] + ["✂️ الوصف طويل جداً، اتعرض الجزء الأول بس."]
+    return out
+
+
+async def send_caption(message, user, context, url: str) -> None:
+    block = await gate(context, user, url, "caption")
+    if block:
+        await message.reply_text(block)
+        return
+    status = await message.reply_text("ثانية… بجيب الوصف ⏳")
+    try:
+        info = await downloader.probe(url)
+    except downloader.DownloadError as exc:
+        await status.edit_text(f"❌ {exc}")
+        return
+    except Exception as exc:
+        await S(context).safe_error("caption", type(exc).__name__, user.id, storemod.detect_platform(url))
+        await status.edit_text("حصلت مشكلة. جرّب تاني بعد شوية.")
+        return
+    msgs = build_caption_messages(info)
+    if not msgs:
+        await status.edit_text("الفيديو ده معندوش وصف أو عنوان متاح.")
+        return
+    await status.delete()
+    for m in msgs:
+        await message.reply_text(m, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def cmd_caption(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message, user = update.effective_message, update.effective_user
+    if not message or not user:
+        return
+    st = S(context)
+    row = await st.touch_user(user)
+    if row.get("is_banned"):
+        await message.reply_text("🚫 حسابك محظور من استخدام البوت.")
+        return
+    text = " ".join(context.args or [])
+    if not downloader.first_url(text) and getattr(message, "reply_to_message", None):
+        text = getattr(message.reply_to_message, "text", None) or ""
+    url = downloader.first_url(text)
+    if not url:
+        if not await st.feature("caption"):
+            await message.reply_text("⛔ الميزة دي متوقفة حالياً.")
+            return
+        context.user_data["await_caption"] = time.time()
+        await message.reply_text("📝 ابعت لينك الفيديو وأنا هجيبلك الوصف والهاشتاجات.")
+        return
+    await send_caption(message, user, context, url)
+
+
 USER_COMMANDS = [
     BotCommand("start", "ابدأ واعرض القائمة الرئيسية"),
     BotCommand("help", "طريقة الاستخدام والحدود"),
+    BotCommand("caption", "نسخ وصف الفيديو من لينك"),
     BotCommand("mydownloads", "آخر تحميلاتي"),
     BotCommand("me", "حسابي وإحصائياتي"),
     BotCommand("id", "اعرف الـ ID بتاعك"),
@@ -245,6 +355,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     block = await gate(context, user, url, None)
     if block:
         await message.reply_text(block)
+        return
+
+    awaiting = context.user_data.pop("await_caption", None) if context.user_data is not None else None
+    if awaiting and time.time() - awaiting < 600:
+        await send_caption(message, user, context, url)
+        return
+
+    awaiting = context.user_data.pop("await_caption", None) if context.user_data is not None else None
+    if awaiting and time.time() - awaiting < 600:
+        await send_caption(message, user, context, url)
         return
 
     feats = await features_map(st)
@@ -433,6 +553,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             context.user_data["mode"] = rest
             await msg.reply_text("تمام ✅ ابعت لينك الفيديو." if rest == "video" else "تمام ✅ ابعت لينك الفيديو وهطلّعلك الصوت MP3.")
+        elif rest == "caption":
+            if not await st.feature("caption"):
+                await msg.reply_text("⛔ الميزة دي متوقفة حالياً.")
+                return
+            context.user_data["await_caption"] = time.time()
+            await msg.reply_text("📝 ابعت لينك الفيديو وأنا هجيبلك الوصف والهاشتاجات.")
         elif rest == "help":
             await msg.reply_text(help_text(await st.setting("max_file_size_mb"), await st.setting("max_duration_minutes")),
                                  parse_mode=ParseMode.HTML)
@@ -541,6 +667,7 @@ def build_app(store_: storemod.Store | None = None) -> Application:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("caption", cmd_caption))
     app.add_handler(CommandHandler("me", cmd_me))
     app.add_handler(CommandHandler("mydownloads", cmd_mydownloads))
     app.add_handler(CommandHandler("admin", admin.cmd_admin))
