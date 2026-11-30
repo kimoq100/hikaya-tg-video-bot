@@ -155,3 +155,27 @@ def test_platform_detection():
     assert d("https://youtu.be/x") == "youtube"
     assert d("https://example.com/x") == "other"
     assert d("https://nottiktok.com/x") == "other"
+
+
+def test_command_menu_admin_only_for_admin_chat(monkeypatch):
+    monkeypatch.setattr(botmod.config, "ADMIN_ID", 1000)
+    bot = MagicMock()
+    bot.set_my_commands = AsyncMock()
+    run(botmod.register_commands(bot))
+    calls = bot.set_my_commands.await_args_list
+    assert len(calls) == 2
+    default_cmds, chat_cmds = calls[0].args[0], calls[1].args[0]
+    assert "admin" not in [c.command for c in default_cmds]
+    assert "admin" in [c.command for c in chat_cmds]
+    assert calls[1].kwargs["scope"].chat_id == 1000
+    assert {"start", "help", "id", "mydownloads", "me"} <= {c.command for c in default_cmds}
+
+
+def test_me_and_mydownloads_commands():
+    ctx = make_context()
+    update, message = make_update("/me")
+    run(botmod.cmd_me(update, ctx))
+    assert "حسابي" in message.reply_text.await_args.args[0]
+    update, message = make_update("/mydownloads")
+    run(botmod.cmd_mydownloads(update, ctx))
+    assert "تحميلات" in message.reply_text.await_args.args[0]
