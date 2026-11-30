@@ -251,3 +251,31 @@ def test_caption_respects_ban_platform_and_feature(monkeypatch):
 
 def test_caption_in_command_menu():
     assert "caption" in [c.command for c in botmod.USER_COMMANDS]
+
+
+def test_shortcuts_help_and_button():
+    import re
+    for cmd in ("/start", "/help", "/caption", "/mydownloads", "/me", "/id"):
+        assert cmd in botmod.SHORTCUTS_AR
+        assert "<code>" + cmd in botmod.SHORTCUTS_AR  # each has an example
+    assert len(botmod.SHORTCUTS_AR) < 4000
+    # menu button exists and the callback sends the section
+    kb = botmod.main_menu(features={})
+    assert any(b.callback_data == "menu:shortcuts" for row in kb.inline_keyboard for b in row)
+    ctx = make_context()
+    q_update, message = make_update("x")
+    q = MagicMock()
+    q.data = "menu:shortcuts"
+    q.answer = AsyncMock()
+    q.message = message
+    q_update.callback_query = q
+    run(botmod.on_callback(q_update, ctx))
+    assert "طريقة استخدام الاختصارات" in message.reply_text.await_args.args[0]
+    # /help text mentions the shortcuts and carries the button
+    update, m2 = make_update("/help")
+    run(botmod.cmd_help(update, ctx))
+    assert "الاختصارات" in m2.reply_text.await_args.args[0]
+    assert m2.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "menu:shortcuts"
+    # every command in the Telegram menu is explained
+    for c in botmod.USER_COMMANDS:
+        assert "/" + c.command in botmod.SHORTCUTS_AR
