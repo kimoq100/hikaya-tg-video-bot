@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: telegram-bot
@@ -43,7 +44,11 @@ jobs:
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # Queue the next run after ~5h17m; it waits behind this one (concurrency)
+          # and starts the moment this job ends, so hand-off does not depend on cron.
+          ( sleep 19000; gh workflow run telegram-bot.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" ) &
           while true; do
             python -m bot.bot
             echo "bot exited with code $?; restarting in 5s"
