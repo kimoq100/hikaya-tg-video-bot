@@ -15,6 +15,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -158,6 +159,67 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if user:
         await update.effective_message.reply_text(f"ID بتاعك: {user.id}")
+
+
+async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    st = S(context)
+    row = await st.touch_user(user)
+    ok, bad = await st.user_counts(user.id)
+    await update.effective_message.reply_text(
+        "👤 <b>حسابي</b>\n"
+        f"🆔 Telegram ID: <code>{user.id}</code>\n"
+        f"📅 أول استخدام: {storemod.to_cairo(row.get('registered_at'))}\n"
+        f"✅ تحميلات ناجحة: {ok}\n❌ تحميلات فاشلة: {bad}",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_mydownloads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    st = S(context)
+    await st.touch_user(user)
+    if not await st.feature("history"):
+        await update.effective_message.reply_text("⛔ الميزة دي متوقفة حالياً.")
+        return
+    rows, total = await st.recent_downloads(user.id, 0, 5)
+    if not rows:
+        await update.effective_message.reply_text("📚 مفيش تحميلات لسه.")
+        return
+    lines = [f"{'✅' if r['status'] == 'success' else '❌'} {storemod.to_cairo(r.get('created_at'))} · "
+             f"{html.escape(str(r.get('platform') or '-'))} · {'🎵' if r.get('media_type') == 'audio' else '🎬'}"
+             for r in rows]
+    nav = [Btn("التالي ▶️", callback_data="hist:1")] if total > 5 else []
+    await update.effective_message.reply_text(
+        f"📚 <b>تحميلاتي</b> ({total})\n" + "\n".join(lines), parse_mode=ParseMode.HTML,
+        reply_markup=Kb([nav]) if nav else None)
+
+
+USER_COMMANDS = [
+    BotCommand("start", "ابدأ واعرض القائمة الرئيسية"),
+    BotCommand("help", "طريقة الاستخدام والحدود"),
+    BotCommand("mydownloads", "آخر تحميلاتي"),
+    BotCommand("me", "حسابي وإحصائياتي"),
+    BotCommand("id", "اعرف الـ ID بتاعك"),
+]
+ADMIN_COMMANDS = USER_COMMANDS + [BotCommand("admin", "لوحة تحكم الأدمن")]
+
+
+async def register_commands(bot) -> None:
+    """Slash-command menu. /admin is listed only in the admin's own chat."""
+    await bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeDefault())
+    if config.ADMIN_ID:
+        await bot.set_my_commands(ADMIN_COMMANDS, scope=BotCommandScopeChat(config.ADMIN_ID))
+
+
+async def post_init(app: Application) -> None:
+    try:
+        await register_commands(app.bot)
+    except Exception as exc:  # never block startup on the menu
+        log.warning("set_my_commands failed: %s", type(exc).__name__)
 
 
 # ---------------------------------------------------------------- messages
@@ -473,12 +535,14 @@ def _start_health_server(port: int) -> None:
 
 
 def build_app(store_: storemod.Store | None = None) -> Application:
-    app = Application.builder().token(config.BOT_TOKEN).concurrent_updates(True).build()
+    app = Application.builder().token(config.BOT_TOKEN).concurrent_updates(True).post_init(post_init).build()
     app.bot_data["store"] = store_ or storemod.Store()
     app.bot_data["registry"] = jobs.Registry()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("me", cmd_me))
+    app.add_handler(CommandHandler("mydownloads", cmd_mydownloads))
     app.add_handler(CommandHandler("admin", admin.cmd_admin))
     app.add_handler(CallbackQueryHandler(admin.on_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(menu|hist|dl):"))
