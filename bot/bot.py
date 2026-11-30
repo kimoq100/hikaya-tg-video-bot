@@ -1,45 +1,101 @@
-"""Telegram video downloader bot.
+"""KARIM DOWNLOADER - Telegram video/audio downloader bot with an admin panel.
 
-Run:  TELEGRAM_BOT_TOKEN=xxxx python -m bot.bot
+Run:  TELEGRAM_BOT_TOKEN=xxxx ADMIN_ID=123 python -m bot.bot
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from telegram import Update
+from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, Update
 from telegram.constants import ChatAction, ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot import config, downloader, keepalive  # noqa: E402
+from bot import admin, config, downloader, jobs, keepalive, store as storemod  # noqa: E402
 
-logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
-)
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 _last_request: dict[int, float] = {}
+PENDING_TTL = 1800
+
+
+def S(context) -> storemod.Store:
+    return context.application.bot_data["store"]
+
+
+def R(context) -> jobs.Registry:
+    return context.application.bot_data["registry"]
+
+
+# ---------------------------------------------------------------- UI helpers
+def main_menu(store_: storemod.Store | None = None, features: dict | None = None) -> Kb:
+    f = features or {}
+    rows = []
+    row = []
+    if f.get("video_download", True):
+        row.append(Btn("🎬 تحميل فيديو", callback_data="menu:video"))
+    if f.get("audio_download", True):
+        row.append(Btn("🎵 تحميل صوت", callback_data="menu:audio"))
+    if row:
+        rows.append(row)
+    row = []
+    if f.get("history", True):
+        row.append(Btn("📚 تحميلاتي", callback_data="hist:0"))
+    row.append(Btn("👤 حسابي", callback_data="menu:me"))
+    rows.append(row)
+    rows.append([Btn("ℹ️ المساعدة", callback_data="menu:help"), Btn("📢 مشاركة البوت", callback_data="menu:share")])
+    return Kb(rows)
+
+
+async def features_map(store_: storemod.Store) -> dict:
+    return {k: await store_.feature(k) for k in storemod.FEATURES}
+
+
+WELCOME = (
+    "🍎 <b>KARIM DOWNLOADER</b>\n"
+    "أهلاً بيك 👋\n"
+    "حمّل الفيديوهات والصوت بسهولة من مواقع التواصل.\n"
+    "ابعت رابط الفيديو أو اختار الخدمة المطلوبة من الأزرار."
+)
+
+
+def help_text(max_mb: int, max_min: int) -> str:
+    return (
+        "ℹ️ <b>المساعدة</b>\n"
+        "ابعت لينك من تيك توك، إنستجرام، فيسبوك أو يوتيوب وأنا أنزّله.\n\n"
+        f"• أقصى حجم للملف: {max_mb} ميجا\n"
+        f"• أقصى مدة: {max_min} دقيقة\n"
+        "• الفيديوهات الخاصة أو اللي محتاجة تسجيل دخول مش هتشتغل.\n"
+        "• لو الفيديو كبير هجرّب جودة أقل أو أضغطه، ولو لسه كبير هقولك."
+    )
 
 
 class ProgressReporter:
     """Throttled progress updates from the download thread into the chat."""
 
-    def __init__(self, message, loop: asyncio.AbstractEventLoop):
+    def __init__(self, message, loop: asyncio.AbstractEventLoop, job: jobs.Job | None = None):
         self.message = message
         self.loop = loop
+        self.job = job
         self.last = 0.0
         self.last_text = ""
 
     def __call__(self, data: dict) -> None:
+        if self.job and self.job.cancelled:
+            raise jobs.Cancelled()
         if data.get("status") != "downloading":
             return
         now = time.monotonic()
@@ -64,12 +120,38 @@ class ProgressReporter:
             pass
 
 
+# ---------------------------------------------------------------- gate
+async def gate(context, user, url: str | None, feature: str | None) -> str | None:
+    """Every download path goes through here: ban, service switch, feature, platform."""
+    st = S(context)
+    await st.refresh()
+    if await st.is_banned(user.id):
+        return "🚫 حسابك محظور من استخدام البوت."
+    if not await st.setting("bot_enabled"):
+        return "🛠️ " + str(await st.setting("maintenance_message"))
+    if feature and not await st.feature(feature):
+        return "⛔ الميزة دي متوقفة حالياً."
+    if url:
+        plat = storemod.detect_platform(url)
+        if not await st.platform_enabled(plat):
+            return f"⛔ التحميل من {storemod.PLATFORMS[plat]} متوقف حالياً."
+    return None
+
+
+# ---------------------------------------------------------------- commands
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(config.WELCOME_AR, disable_web_page_preview=True)
+    user = update.effective_user
+    if user:
+        await S(context).touch_user(user)
+    f = await features_map(S(context))
+    await update.effective_message.reply_text(WELCOME, parse_mode=ParseMode.HTML, reply_markup=main_menu(features=f))
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(config.HELP_AR, disable_web_page_preview=True)
+    st = S(context)
+    await update.effective_message.reply_text(
+        help_text(await st.setting("max_file_size_mb"), await st.setting("max_duration_minutes")),
+        parse_mode=ParseMode.HTML)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -78,14 +160,19 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.effective_message.reply_text(f"ID بتاعك: {user.id}")
 
 
+# ---------------------------------------------------------------- messages
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
         return
+    if admin.is_admin(update) and await admin.on_admin_text(update, context):
+        return  # consumed as admin input
 
-    if config.ALLOWED_USER_IDS and user.id not in config.ALLOWED_USER_IDS:
-        await message.reply_text(config.NOT_ALLOWED_AR)
+    st = S(context)
+    row = await st.touch_user(user)
+    if row.get("is_banned"):
+        await message.reply_text("🚫 حسابك محظور من استخدام البوت.")
         return
 
     url = downloader.first_url(message.text or "")
@@ -93,88 +180,282 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(config.NOT_A_LINK_AR, disable_web_page_preview=True)
         return
 
+    block = await gate(context, user, url, None)
+    if block:
+        await message.reply_text(block)
+        return
+
+    feats = await features_map(st)
+    mode = context.user_data.get("mode") if hasattr(context, "user_data") and context.user_data is not None else None
+    can_v, can_a = feats.get("video_download"), feats.get("audio_download")
+    if not can_v and not can_a:
+        await message.reply_text("⛔ التحميل متوقف حالياً.")
+        return
+    if mode == "audio" and not can_a:
+        mode = None
+    if mode == "video" and not can_v:
+        mode = None
+    if not mode and can_v and not can_a:
+        mode = "video"
+    if not mode and can_a and not can_v:
+        mode = "audio"
+    if not mode:
+        pend = context.application.bot_data.setdefault("pending", {})
+        for k in [k for k, v in pend.items() if time.time() - v[2] > PENDING_TTL]:
+            pend.pop(k, None)
+        token = uuid.uuid4().hex[:10]
+        pend[token] = (user.id, url, time.time())
+        rows = [[]]
+        if can_v:
+            rows[0].append(Btn("🎬 فيديو", callback_data=f"dl:v:{token}"))
+        if can_a:
+            rows[0].append(Btn("🎵 صوت", callback_data=f"dl:a:{token}"))
+        extra = []
+        if feats.get("video_info"):
+            extra.append(Btn("ℹ️ معلومات", callback_data=f"dl:i:{token}"))
+        if feats.get("thumbnail"):
+            extra.append(Btn("🖼️ الغلاف", callback_data=f"dl:t:{token}"))
+        if extra:
+            rows.append(extra)
+        await message.reply_text("اختار المطلوب 👇", reply_markup=Kb(rows))
+        return
+    await start_download(message, user, context, url, mode)
+
+
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Photos only matter as broadcast content, and only from the admin.
+    if admin.is_admin(update):
+        await admin.on_admin_photo(update, context)
+
+
+# ---------------------------------------------------------------- download
+async def start_download(message, user, context, url: str, mode: str) -> None:
+    st = S(context)
+    feature = "audio_download" if mode == "audio" else "video_download"
+    block = await gate(context, user, url, feature)
+    if block:
+        await message.reply_text(block)
+        return
+
+    cooldown = await st.setting("cooldown_seconds")
     now = time.monotonic()
-    if now - _last_request.get(user.id, 0.0) < config.USER_COOLDOWN_SEC:
+    if now - _last_request.get(user.id, 0.0) < cooldown:
         await message.reply_text("استنى شوية بين كل فيديو والتاني 🙏")
         return
     _last_request[user.id] = now
 
-    sem: asyncio.Semaphore = context.application.bot_data["sem"]
+    platform = storemod.detect_platform(url)
+    reg = R(context)
+    job = reg.add(jobs.Job(user_id=user.id, platform=platform, mode=mode))
     status = await message.reply_text("ثانية… بشوف اللينك ⏳")
-
-    async with sem:
-        reporter = ProgressReporter(status, asyncio.get_running_loop())
-        try:
-            result = await downloader.download(
-                url,
-                max_mb=config.MAX_MB,
-                max_duration_min=config.MAX_DURATION_MIN,
-                on_progress=reporter,
-                cookies_file=config.COOKIES_PATH or None,
-            )
-        except downloader.TooLong as exc:
-            await status.edit_text(f"⏱️ {exc}")
-            return
-        except downloader.TooLarge as exc:
-            await status.edit_text(f"📦 {exc}")
-            return
-        except downloader.InvalidLink as exc:
-            await status.edit_text(f"🔗 {exc}")
-            return
-        except downloader.DownloadError as exc:
-            await status.edit_text(f"❌ {exc}")
-            return
-        except Exception:
-            log.exception("unexpected download failure for %s", url)
-            await status.edit_text("حصلت مشكلة غير متوقعة. جرّب تاني بعد شوية.")
-            return
-
-        try:
-            size = result.size
-            if size > config.TELEGRAM_UPLOAD_LIMIT:
-                await status.edit_text(
-                    f"الملف {downloader.human_size(size)}، وده أكبر من حد تليجرام "
-                    f"({downloader.human_size(config.TELEGRAM_UPLOAD_LIMIT)})."
-                )
+    try:
+        while True:  # wait for a free slot (limit is live-editable from the panel)
+            if job.cancelled:
+                await status.edit_text("⛔ اتلغى الطلب.")
                 return
+            if len(reg.running()) < await st.setting("max_concurrent_downloads"):
+                break
+            await status.edit_text("في طابور انتظار ⏳ هبدأ أول ما يبقى في مكان…")
+            await asyncio.sleep(2)
+        job.state, job.started = "running", time.time()
+        await _run(message, user, context, status, url, mode, platform, job)
+    finally:
+        reg.remove(job)
 
-            caption = result.title.strip()[:900]
-            if result.webpage_url:
-                caption = f"{caption}\n{result.webpage_url}"
-            await status.edit_text(f"بنرفع… ({downloader.human_size(size)})")
-            await context.bot.send_chat_action(message.chat_id, ChatAction.UPLOAD_VIDEO)
 
+async def _run(message, user, context, status, url, mode, platform, job) -> None:
+    st = S(context)
+    max_mb = await st.setting("max_file_size_mb")
+    max_min = await st.setting("max_duration_minutes")
+    media = "audio" if mode == "audio" else "video"
+    reporter = ProgressReporter(status, asyncio.get_running_loop(), job)
+    try:
+        result = await downloader.download(
+            url, mode=mode, max_mb=max_mb, max_duration_min=max_min,
+            on_progress=reporter, cookies_file=config.COOKIES_PATH or None)
+    except jobs.Cancelled:
+        await status.edit_text("⛔ الأدمن لغى العملية.")
+        return
+    except downloader.TooLong as exc:
+        await st.log_download(user.id, platform, media, "failed", error_code="too_long")
+        await status.edit_text(f"⏱️ {exc}")
+        return
+    except downloader.TooLarge as exc:
+        await st.log_download(user.id, platform, media, "failed", error_code="too_large")
+        await status.edit_text(f"📦 {exc}")
+        return
+    except downloader.InvalidLink as exc:
+        await st.log_download(user.id, platform, media, "failed", error_code="invalid_link")
+        await status.edit_text(f"🔗 {exc}")
+        return
+    except downloader.DownloadError as exc:
+        await st.log_download(user.id, platform, media, "failed", error_code="download_error")
+        await st.safe_error("download_error", str(exc), user.id, platform)
+        await status.edit_text(f"❌ {exc}")
+        return
+    except Exception as exc:
+        if job.cancelled:
+            await status.edit_text("⛔ الأدمن لغى العملية.")
+            return
+        log.exception("unexpected download failure")
+        await st.log_download(user.id, platform, media, "failed", error_code="unexpected")
+        await st.safe_error("unexpected", type(exc).__name__, user.id, platform)
+        await status.edit_text("حصلت مشكلة غير متوقعة. جرّب تاني بعد شوية.")
+        return
+
+    try:
+        if job.cancelled:
+            await status.edit_text("⛔ الأدمن لغى العملية.")
+            return
+        size = result.size
+        limit = int(max_mb) * 1024 * 1024
+        if size > limit or size > config.TELEGRAM_UPLOAD_LIMIT:  # final guard before every send
+            await st.log_download(user.id, platform, media, "failed", size=size, error_code="too_large")
+            await status.edit_text(
+                "⚠️ حجم الملف أكبر من المسموح!\n"
+                f"📦 حجم الملف: {downloader.human_size(size)}\n"
+                f"📦 الحد الأقصى: {max_mb} MB\n"
+                "جرّب اختيار جودة أقل.")
+            return
+        caption = result.title.strip()[:900]
+        if result.webpage_url:
+            caption = f"{caption}\n{result.webpage_url}"
+        await status.edit_text(f"بنرفع… ({downloader.human_size(size)})")
+        await context.bot.send_chat_action(
+            message.chat_id, ChatAction.UPLOAD_VOICE if mode == "audio" else ChatAction.UPLOAD_VIDEO)
+        try:
             with open(result.path, "rb") as handle:
-                if result.is_video:
-                    await message.reply_video(
-                        video=handle,
-                        caption=caption[:1024],
-                        supports_streaming=True,
-                        duration=result.duration,
-                        width=result.width,
-                        height=result.height,
-                        read_timeout=600,
-                        write_timeout=600,
-                    )
+                if mode == "audio":
+                    await message.reply_audio(audio=handle, caption=caption[:1024], title=result.title[:60],
+                                              duration=result.duration, read_timeout=600, write_timeout=600)
+                elif result.is_video:
+                    await message.reply_video(video=handle, caption=caption[:1024], supports_streaming=True,
+                                              duration=result.duration, width=result.width, height=result.height,
+                                              read_timeout=600, write_timeout=600)
                 else:
-                    await message.reply_document(
-                        document=handle,
-                        caption=caption[:1024],
-                        read_timeout=600,
-                        write_timeout=600,
-                    )
-            await status.delete()
-        finally:
-            result.cleanup()
+                    await message.reply_document(document=handle, caption=caption[:1024],
+                                                 read_timeout=600, write_timeout=600)
+        except Exception as exc:
+            await st.log_download(user.id, platform, media, "failed", size=size, error_code="send_failed")
+            await st.safe_error("send_failed", type(exc).__name__, user.id, platform)
+            await status.edit_text("التحميل خلص بس الرفع فشل. جرّب تاني.")
+            return
+        await st.log_download(user.id, platform, media, "success", quality=str(result.height or ""),
+                              size=size, duration=result.duration)
+        await status.delete()
+    finally:
+        result.cleanup()
+
+
+# ---------------------------------------------------------------- callbacks
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    user = update.effective_user
+    if not q or not user:
+        return
+    data = q.data or ""
+    st = S(context)
+    row = await st.touch_user(user)
+    if row.get("is_banned"):
+        await q.answer("🚫 حسابك محظور", show_alert=True)
+        return
+    await q.answer()
+    msg = q.message
+    kind, _, rest = data.partition(":")
+
+    if kind == "menu":
+        if rest in ("video", "audio"):
+            feat = "video_download" if rest == "video" else "audio_download"
+            if not await st.feature(feat):
+                await msg.reply_text("⛔ الميزة دي متوقفة حالياً.")
+                return
+            context.user_data["mode"] = rest
+            await msg.reply_text("تمام ✅ ابعت لينك الفيديو." if rest == "video" else "تمام ✅ ابعت لينك الفيديو وهطلّعلك الصوت MP3.")
+        elif rest == "help":
+            await msg.reply_text(help_text(await st.setting("max_file_size_mb"), await st.setting("max_duration_minutes")),
+                                 parse_mode=ParseMode.HTML)
+        elif rest == "me":
+            ok, bad = await st.user_counts(user.id)
+            await msg.reply_text(
+                "👤 <b>حسابي</b>\n"
+                f"🆔 Telegram ID: <code>{user.id}</code>\n"
+                f"📅 أول استخدام: {storemod.to_cairo(row.get('registered_at'))}\n"
+                f"✅ تحميلات ناجحة: {ok}\n❌ تحميلات فاشلة: {bad}",
+                parse_mode=ParseMode.HTML)
+        elif rest == "share":
+            link = f"https://t.me/{context.bot.username}"
+            await msg.reply_text("📢 شارك البوت مع صحابك:", reply_markup=Kb([[Btn(
+                "مشاركة", url=f"https://t.me/share/url?url={link}&text=بوت تحميل فيديوهات مجاني")]]))
+    elif kind == "hist":
+        if not await st.feature("history"):
+            await msg.reply_text("⛔ الميزة دي متوقفة حالياً.")
+            return
+        page = max(0, int(rest) if rest.isdigit() else 0)
+        rows, total = await st.recent_downloads(user.id, page * 5, 5)
+        if not rows:
+            text = "📚 مفيش تحميلات لسه."
+        else:
+            lines = [f"{'✅' if r['status'] == 'success' else '❌'} {storemod.to_cairo(r.get('created_at'))} · "
+                     f"{html.escape(str(r.get('platform') or '-'))} · {'🎵' if r.get('media_type') == 'audio' else '🎬'}"
+                     for r in rows]
+            text = f"📚 <b>تحميلاتي</b> ({total})\n" + "\n".join(lines)
+        nav = []
+        if page > 0:
+            nav.append(Btn("◀️ السابق", callback_data=f"hist:{page - 1}"))
+        if (page + 1) * 5 < total:
+            nav.append(Btn("التالي ▶️", callback_data=f"hist:{page + 1}"))
+        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=Kb([nav]) if nav else None)
+    elif kind == "dl":
+        action, _, token = rest.partition(":")
+        entry = context.application.bot_data.get("pending", {}).get(token)
+        if not entry or entry[0] != user.id or time.time() - entry[2] > PENDING_TTL:
+            await msg.reply_text("الطلب ده قديم. ابعت اللينك تاني.")
+            return
+        url = entry[1]
+        if action in ("v", "a"):
+            await start_download(msg, user, context, url, "video" if action == "v" else "audio")
+        elif action in ("i", "t"):
+            feat = "video_info" if action == "i" else "thumbnail"
+            block = await gate(context, user, url, feat)
+            if block:
+                await msg.reply_text(block)
+                return
+            try:
+                info = await downloader.probe(url)
+            except downloader.DownloadError as exc:
+                await msg.reply_text(f"❌ {exc}")
+                return
+            if action == "i":
+                dur = info.get("duration")
+                lines = [f"ℹ️ <b>{html.escape(info.get('title') or '-')}</b>",
+                         f"🌐 المنصة: {storemod.PLATFORMS[storemod.detect_platform(url)]}"]
+                if dur:
+                    lines.append(f"⏱️ المدة: {int(dur) // 60}:{int(dur) % 60:02d}")
+                if info.get("heights"):
+                    lines.append("🎞️ الجودات: " + ", ".join(f"{h}p" for h in info["heights"][-5:]))
+                if info.get("size"):
+                    lines.append(f"📦 الحجم التقريبي: {downloader.human_size(info['size'])}")
+                await msg.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            else:
+                thumb = info.get("thumbnail")
+                if not thumb:
+                    await msg.reply_text("مفيش صورة غلاف متاحة للفيديو ده.")
+                    return
+                try:
+                    await msg.reply_photo(photo=thumb)
+                except Exception:
+                    await msg.reply_text("مقدرتش أجيب صورة الغلاف.")
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    log.exception("handler error", exc_info=context.error)
+    log.error("handler error: %s", type(context.error).__name__, exc_info=context.error)
+    try:
+        await S(context).safe_error("handler", type(context.error).__name__)
+    except Exception:
+        pass
 
 
 def _start_health_server(port: int) -> None:
-    """Free hosts (Render/Railway) need an open port; this keeps them happy."""
-
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             body = b"ok"
@@ -184,34 +465,41 @@ def _start_health_server(port: int) -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, *args):  # silence access logs
+        def log_message(self, *args):
             return
 
     server = HTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    log.info("health server listening on :%s", port)
+
+
+def build_app(store_: storemod.Store | None = None) -> Application:
+    app = Application.builder().token(config.BOT_TOKEN).concurrent_updates(True).build()
+    app.bot_data["store"] = store_ or storemod.Store()
+    app.bot_data["registry"] = jobs.Registry()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("admin", admin.cmd_admin))
+    app.add_handler(CallbackQueryHandler(admin.on_callback, pattern=r"^adm:"))
+    app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(menu|hist|dl):"))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    app.add_error_handler(on_error)
+    return app
 
 
 def main() -> None:
     if not config.BOT_TOKEN:
-        raise SystemExit(
-            "TELEGRAM_BOT_TOKEN مش متظبط. حطّه في متغيرات البيئة على السيرفر، "
-            "ومتحطوش في الكود ولا في الشات."
-        )
+        raise SystemExit("TELEGRAM_BOT_TOKEN مش متظبط. حطّه في متغيرات البيئة، ومتحطوش في الكود ولا في الشات.")
     if config.PORT:
         _start_health_server(config.PORT)
     if config.PUBLIC_URL:
         keepalive.start(config.PUBLIC_URL, config.KEEPALIVE_SEC)
-
-    app = Application.builder().token(config.BOT_TOKEN).build()
-    app.bot_data["sem"] = asyncio.Semaphore(config.MAX_CONCURRENT)
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("id", cmd_id))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    app.add_error_handler(on_error)
-
-    log.info("bot starting (max %s MB, %s min)", config.MAX_MB, config.MAX_DURATION_MIN)
+    if not config.ADMIN_ID:
+        log.warning("ADMIN_ID not set: the admin panel is disabled")
+    app = build_app()
+    log.info("bot starting (default max %s MB, admin %s)", config.DEFAULT_MAX_MB,
+             "set" if config.ADMIN_ID else "off")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 

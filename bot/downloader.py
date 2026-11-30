@@ -299,9 +299,103 @@ def _looks_like_video(path: Path) -> bool:
     return path.suffix.lower() in {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 
 
+def _download_audio_sync(
+    url: str,
+    workdir: Path,
+    max_mb: int,
+    max_duration_min: int,
+    progress_hook: Optional[Callable[[dict], None]],
+    cookies_file: Optional[str],
+) -> DownloadResult:
+    max_bytes = int(max_mb * 1024 * 1024)
+    if not _ffmpeg_available():
+        raise DownloadError("تحويل الصوت مش متاح دلوقتي.")
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                           "socket_timeout": 25, "skip_download": True}) as probe:
+        info = probe.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise DownloadError("مفيش فيديو في اللينك ده")
+        info = entries[0]
+    duration = info.get("duration")
+    if duration and max_duration_min and duration > max_duration_min * 60:
+        raise TooLong(f"الفيديو أطول من {max_duration_min} دقيقة. جرّب حاجة أقصر.")
+    opts = {
+        "outtmpl": os.path.join(str(workdir), "%(id).40s.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True,
+        "restrictfilenames": True, "retries": 3, "socket_timeout": 25,
+        "progress_hooks": [progress_hook] if progress_hook else [],
+        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "128"}],
+    }
+    if cookies_file and Path(cookies_file).is_file():
+        opts["cookiefile"] = str(cookies_file)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc).lower()
+        if "private" in msg or "login" in msg or "cookies" in msg:
+            raise DownloadError("الفيديو ده محتاج تسجيل دخول أو خاص، فمش هقدر أحمّله.") from exc
+        if "unsupported url" in msg:
+            raise DownloadError("الموقع ده مش مدعوم.") from exc
+        raise DownloadError("التحميل فشل. جرّب لينك تاني.") from exc
+    files = [p for p in workdir.iterdir() if p.is_file() and p.suffix.lower() == ".mp3"]
+    if not files:
+        raise DownloadError("مقدرتش أطلّع الصوت من الفيديو ده.")
+    audio = max(files, key=lambda p: p.stat().st_size)
+    if audio.stat().st_size > max_bytes:
+        raise TooLarge(
+            f"الصوت حجمه {human_size(audio.stat().st_size)} وأكبر من الحد المسموح "
+            f"({max_mb} ميجا). جرّب مقطع أقصر."
+        )
+    return DownloadResult(
+        path=audio, title=(info.get("title") or "صوت").strip(),
+        webpage_url=info.get("webpage_url") or url,
+        duration=int(duration) if duration else None, is_video=False, workdir=workdir,
+    )
+
+
+def _probe_sync(url: str) -> dict:
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                           "socket_timeout": 25, "skip_download": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            raise DownloadError("مفيش فيديو في اللينك ده")
+        info = entries[0]
+    heights = sorted({f.get("height") for f in (info.get("formats") or []) if f.get("height")})
+    size = info.get("filesize") or info.get("filesize_approx")
+    return {
+        "title": (info.get("title") or "").strip(),
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "heights": heights,
+        "size": size,
+        "uploader": info.get("uploader"),
+    }
+
+
+async def probe(url: str) -> dict:
+    """Metadata only (title, duration, thumbnail, real available heights)."""
+    url = validate_url(url)
+    try:
+        return await asyncio.to_thread(_probe_sync, url)
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc).lower()
+        if "unsupported url" in msg:
+            raise DownloadError("الموقع ده مش مدعوم.") from exc
+        if "private" in msg or "login" in msg or "cookies" in msg:
+            raise DownloadError("الفيديو ده خاص أو محتاج تسجيل دخول.") from exc
+        raise DownloadError("مقدرتش أجيب معلومات اللينك ده.") from exc
+
+
 async def download(
     url: str,
     *,
+    mode: str = "video",
     max_mb: int = 45,
     max_duration_min: int = 20,
     workdir: Optional[Path] = None,
@@ -313,8 +407,9 @@ async def download(
     workdir = workdir or Path(tempfile.mkdtemp(prefix="tgvid_"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
+        fn = _download_audio_sync if mode == "audio" else _download_sync
         return await asyncio.to_thread(
-            _download_sync, url, workdir, max_mb, max_duration_min, on_progress, cookies_file
+            fn, url, workdir, max_mb, max_duration_min, on_progress, cookies_file
         )
     except Exception:
         shutil.rmtree(workdir, ignore_errors=True)

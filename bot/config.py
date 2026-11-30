@@ -28,10 +28,14 @@ def _ids(name: str) -> set[int]:
 
 BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_USER_IDS: set[int] = _ids("ALLOWED_USER_IDS")
-MAX_MB: int = _int("MAX_MB", 45)                 # stay under Telegram's 50 MB bot limit
-MAX_DURATION_MIN: int = _int("MAX_DURATION_MIN", 20)
-MAX_CONCURRENT: int = _int("MAX_CONCURRENT", 2)
-USER_COOLDOWN_SEC: int = _int("USER_COOLDOWN_SEC", 5)
+ADMIN_ID: int = _int("ADMIN_ID", 0)             # only this Telegram user can open /admin
+# Defaults used until the admin changes them in the panel (values live in the database).
+DEFAULT_MAX_MB: int = _int("MAX_MB", 40)
+DEFAULT_MAX_DURATION_MIN: int = _int("MAX_DURATION_MIN", 20)
+DEFAULT_CONCURRENT: int = _int("MAX_CONCURRENT", 2)
+DEFAULT_COOLDOWN: int = _int("USER_COOLDOWN_SEC", 5)
+MAX_MB = DEFAULT_MAX_MB
+MAX_DURATION_MIN = DEFAULT_MAX_DURATION_MIN
 TELEGRAM_UPLOAD_LIMIT: int = _int("TELEGRAM_UPLOAD_LIMIT_MB", 50) * 1024 * 1024
 COOKIES_FILE: str = os.getenv("COOKIES_FILE", "").strip()
 PORT: int = _int("PORT", 0)
