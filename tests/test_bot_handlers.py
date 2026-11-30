@@ -179,3 +179,75 @@ def test_me_and_mydownloads_commands():
     update, message = make_update("/mydownloads")
     run(botmod.cmd_mydownloads(update, ctx))
     assert "تحميلات" in message.reply_text.await_args.args[0]
+
+
+def _info(**kw):
+    return {"title": "عنوان", "description": "وصف الفيديو\nسطر تاني #مصر #fun", "tags": ["tiktok", "fun"], **kw}
+
+
+def test_caption_messages_copyable_hashtags_and_limit():
+    msgs = botmod.build_caption_messages(_info())
+    joined = "\n".join(msgs)
+    assert "<code>وصف الفيديو" in joined and "#مصر" in joined and "#tiktok" in joined
+    assert joined.count("#fun") >= 1
+    long = botmod.build_caption_messages(_info(description=("سطر طويل <&> " * 40 + "\n") * 120))
+    assert len(long) > 2 and all(len(m) <= 4096 for m in long)
+    assert botmod.build_caption_messages({"title": "", "description": "", "tags": []}) == []
+    assert all(len(p) <= 3500 for p in botmod.split_text("x" * 10000))
+    assert all(len(__import__("html").escape(p)) <= 3500 for p in botmod.split_text("<&>" * 5000))
+
+
+def test_caption_command_with_link_and_without(monkeypatch):
+    ctx = make_context()
+    ctx.args = ["https://www.tiktok.com/@x/video/1"]
+
+    async def fake_probe(url):
+        return _info()
+
+    monkeypatch.setattr(botmod.downloader, "probe", fake_probe)
+    update, message = make_update("/caption x")
+    update.effective_message.reply_to_message = None
+    run(botmod.cmd_caption(update, ctx))
+    sent = [c.args[0] for c in message.reply_text.await_args_list]
+    assert any("<code>" in m for m in sent)
+    # no link: asks for one, then the next plain link message returns the caption
+    ctx2 = make_context()
+    ctx2.args = []
+    update, message = make_update("/caption")
+    update.effective_message.reply_to_message = None
+    run(botmod.cmd_caption(update, ctx2))
+    assert "await_caption" in ctx2.user_data
+    update2, message2 = make_update("https://www.instagram.com/reel/abc")
+    run(botmod.on_message(update2, ctx2))
+    assert any("<code>" in c.args[0] for c in message2.reply_text.await_args_list)
+    assert "await_caption" not in ctx2.user_data
+
+
+def test_caption_respects_ban_platform_and_feature(monkeypatch):
+    called = []
+
+    async def fake_probe(url):
+        called.append(url)
+        return _info()
+
+    monkeypatch.setattr(botmod.downloader, "probe", fake_probe)
+    ctx = make_context()
+    st = ctx.application.bot_data["store"]
+    ctx.args = ["https://www.tiktok.com/@x/video/1"]
+    update, message = make_update("/caption")
+    update.effective_message.reply_to_message = None
+    run(st.set_platform("tiktok", False, 1))
+    run(botmod.cmd_caption(update, ctx))
+    assert not called and "TikTok" in message.reply_text.await_args.args[0]
+    run(st.set_platform("tiktok", True, 1))
+    run(st.set_feature("caption", False, 1))
+    run(botmod.cmd_caption(update, ctx))
+    assert not called
+    run(st.set_feature("caption", True, 1))
+    run(st.set_ban(42, True, 1))
+    run(botmod.cmd_caption(update, ctx))
+    assert not called and "محظور" in message.reply_text.await_args.args[0]
+
+
+def test_caption_in_command_menu():
+    assert "caption" in [c.command for c in botmod.USER_COMMANDS]
