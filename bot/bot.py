@@ -60,6 +60,7 @@ def main_menu(store_: storemod.Store | None = None, features: dict | None = None
     row.append(Btn("👤 حسابي", callback_data="menu:me"))
     rows.append(row)
     rows.append([Btn("ℹ️ المساعدة", callback_data="menu:help"), Btn("📢 مشاركة البوت", callback_data="menu:share")])
+    rows.append([Btn("⌨️ طريقة استخدام الاختصارات", callback_data="menu:shortcuts")])
     return Kb(rows)
 
 
@@ -75,6 +76,26 @@ WELCOME = (
 )
 
 
+SHORTCUTS_AR = (
+    "⌨️ <b>طريقة استخدام الاختصارات</b>\n"
+    "الاختصارات هي أوامر بتبدأ بـ / . اكتب / في الشات وهتظهرلك القائمة، أو دوس على الأمر.\n\n"
+    "▶️ <b>/start</b>\nبيفتح القائمة الرئيسية بالأزرار.\nمثال: ابعت <code>/start</code>\n\n"
+    "ℹ️ <b>/help</b>\nشرح البوت والحدود (الحجم والمدة) وطريقة الاستخدام.\nمثال: ابعت <code>/help</code>\n\n"
+    "📝 <b>/caption</b>\nبيجيبلك وصف الفيديو والهاشتاجات في نص تنسخه بضغطة.\n"
+    "مثال: <code>/caption https://www.tiktok.com/@user/video/123</code>\n"
+    "أو ابعت <code>/caption</code> لوحده وبعدها ابعت اللينك.\n\n"
+    "📚 <b>/mydownloads</b>\nآخر تحميلاتك (الناجحة والفاشلة) مع التاريخ والمنصة.\nمثال: ابعت <code>/mydownloads</code>\n\n"
+    "👤 <b>/me</b>\nحسابك: الـ ID وأول استخدام وعدد تحميلاتك.\nمثال: ابعت <code>/me</code>\n\n"
+    "🆔 <b>/id</b>\nبيقولك الـ Telegram ID بتاعك.\nمثال: ابعت <code>/id</code>\n\n"
+    "🔘 <b>أزرار القائمة الرئيسية</b>\n"
+    "• 🎬 تحميل فيديو / 🎵 تحميل صوت: دوس عليه وبعدها ابعت اللينك.\n"
+    "• 📝 نسخ الوصف: دوس عليه وابعت اللينك.\n"
+    "• 📚 تحميلاتي و 👤 حسابي: زي /mydownloads و /me.\n"
+    "• 📢 مشاركة البوت: بتبعت البوت لصاحبك.\n\n"
+    "💡 أسرع طريقة: ابعت لينك الفيديو على طول وهيطلعلك اختيار فيديو أو صوت."
+)
+
+
 def help_text(max_mb: int, max_min: int) -> str:
     return (
         "ℹ️ <b>المساعدة</b>\n"
@@ -82,7 +103,11 @@ def help_text(max_mb: int, max_min: int) -> str:
         f"• أقصى حجم للملف: {max_mb} ميجا\n"
         f"• أقصى مدة: {max_min} دقيقة\n"
         "• الفيديوهات الخاصة أو اللي محتاجة تسجيل دخول مش هتشتغل.\n"
-        "• لو الفيديو كبير هجرّب جودة أقل أو أضغطه، ولو لسه كبير هقولك."
+        "• لو الفيديو كبير هجرّب جودة أقل أو أضغطه، ولو لسه كبير هقولك.\n\n"
+        "⌨️ <b>الاختصارات</b>\n"
+        "/start القائمة · /help المساعدة · /caption وصف الفيديو · /mydownloads تحميلاتي · /me حسابي · /id الـ ID\n"
+        "مثال: <code>/caption https://www.tiktok.com/@user/video/123</code>\n"
+        "دوس على «طريقة استخدام الاختصارات» تحت لشرح كل واحد بمثال."
     )
 
 
@@ -154,7 +179,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     st = S(context)
     await update.effective_message.reply_text(
         help_text(await st.setting("max_file_size_mb"), await st.setting("max_duration_minutes")),
-        parse_mode=ParseMode.HTML)
+        parse_mode=ParseMode.HTML, reply_markup=Kb([[Btn("⌨️ طريقة استخدام الاختصارات", callback_data="menu:shortcuts")]]))
+
+
+async def cmd_shortcuts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(SHORTCUTS_AR, parse_mode=ParseMode.HTML)
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -559,9 +588,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             context.user_data["await_caption"] = time.time()
             await msg.reply_text("📝 ابعت لينك الفيديو وأنا هجيبلك الوصف والهاشتاجات.")
+        elif rest == "shortcuts":
+            await msg.reply_text(SHORTCUTS_AR, parse_mode=ParseMode.HTML)
         elif rest == "help":
             await msg.reply_text(help_text(await st.setting("max_file_size_mb"), await st.setting("max_duration_minutes")),
-                                 parse_mode=ParseMode.HTML)
+                                 parse_mode=ParseMode.HTML, reply_markup=Kb([[Btn(
+                                     "⌨️ طريقة استخدام الاختصارات", callback_data="menu:shortcuts")]]))
         elif rest == "me":
             ok, bad = await st.user_counts(user.id)
             await msg.reply_text(
