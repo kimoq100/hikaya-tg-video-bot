@@ -29,6 +29,9 @@ def _ids(name: str) -> set[int]:
 BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_USER_IDS: set[int] = _ids("ALLOWED_USER_IDS")
 ADMIN_ID: int = _int("ADMIN_ID", 0)             # only this Telegram user can open /admin
+# Private by default: with no explicit allow-list, only the admin account may use the bot.
+if not ALLOWED_USER_IDS and ADMIN_ID:
+    ALLOWED_USER_IDS = {ADMIN_ID}
 # Defaults used until the admin changes them in the panel (values live in the database).
 DEFAULT_MAX_MB: int = _int("MAX_MB", 40)
 DEFAULT_MAX_DURATION_MIN: int = _int("MAX_DURATION_MIN", 20)
