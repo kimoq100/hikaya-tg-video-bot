@@ -9,6 +9,7 @@ import asyncio
 import html
 import logging
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -23,7 +24,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot import admin, config, downloader, jobs, keepalive, store as storemod  # noqa: E402
+from bot import admin, ai, config, downloader, jobs, keepalive, stickers, store as storemod  # noqa: E402
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -52,6 +53,8 @@ def main_menu(store_: storemod.Store | None = None, features: dict | None = None
         row.append(Btn("🎵 تحميل صوت", callback_data="menu:audio"))
     if row:
         rows.append(row)
+    rows.append([Btn("🧩 ملصق من صورة", callback_data="menu:sticker"),
+                 Btn("🤖 اسأل الذكاء الاصطناعي", callback_data="menu:ai")])
     row = []
     if f.get("caption", True):
         rows.append([Btn("📝 نسخ الوصف", callback_data="menu:caption")])
@@ -343,6 +346,9 @@ USER_COMMANDS = [
     BotCommand("mydownloads", "آخر تحميلاتي"),
     BotCommand("me", "حسابي وإحصائياتي"),
     BotCommand("id", "اعرف الـ ID بتاعك"),
+    BotCommand("sticker", "صورة أو فيديو → ملصق"),
+    BotCommand("model", "تغيير موديل الذكاء الاصطناعي"),
+    BotCommand("reset", "مسح محادثة الذكاء الاصطناعي"),
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [BotCommand("admin", "لوحة تحكم الأدمن")]
 
@@ -370,6 +376,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if admin.is_admin(update) and await admin.on_admin_text(update, context):
         return  # consumed as admin input
 
+    if not is_allowed(user):
+        await message.reply_text(config.NOT_ALLOWED_AR)
+        return
+
     st = S(context)
     row = await st.touch_user(user)
     if row.get("is_banned"):
@@ -378,7 +388,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     url = downloader.first_url(message.text or "")
     if not url:
-        await message.reply_text(config.NOT_A_LINK_AR, disable_web_page_preview=True)
+        await ai_reply(message, user, context, message.text or "")
         return
 
     block = await gate(context, user, url, None)
@@ -433,10 +443,122 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await start_download(message, user, context, url, mode)
 
 
+STICKER_PROMPT = (
+    "🧩 ابعتلي صورة أو مقطع فيديو قصير (لحد ٣ ثواني) وأنا أعمله ملصق وأبعتهولك."
+)
+CHAT_HISTORY: dict[int, list[dict]] = {}
+
+
+def is_allowed(user) -> bool:
+    """Private by default: with no allow-list set, only the admin account gets in."""
+    allowed = config.ALLOWED_USER_IDS
+    return not allowed or user.id in allowed
+
+
+async def ai_reply(message, user, context, text: str) -> None:
+    """Answer a plain-text message with the FreeModel chat model."""
+    if not ai.configured():
+        await message.reply_text(config.NOT_A_LINK_AR, disable_web_page_preview=True)
+        return
+    history = CHAT_HISTORY.setdefault(user.id, [])
+    history.append({"role": "user", "content": text[:4000]})
+    model = context.user_data.get("model") if context.user_data is not None else None
+    await message.chat.send_action(ChatAction.TYPING)
+    try:
+        answer = await ai.complete(history[-2 * ai.HISTORY_TURNS:], model=model)
+    except ai.AIError as exc:
+        history.pop()
+        await message.reply_text(f"🤖 {exc}")
+        return
+    history.append({"role": "assistant", "content": answer})
+    del history[:-2 * ai.HISTORY_TURNS]
+    for chunk in split_text(answer):
+        await message.reply_text(chunk)
+
+
+async def _sticker_wanted(context) -> bool:
+    data = context.user_data
+    if data is None:
+        return False
+    started = data.pop("await_sticker", 0)
+    return bool(started) and time.time() - started < 600
+
+
+async def _make_and_send_sticker(update, context, animated: bool) -> None:
+    message = update.effective_message
+    media = None
+    if message.photo:
+        media = message.photo[-1]
+    elif message.animation:
+        media, animated = message.animation, True
+    elif message.video:
+        media, animated = message.video, True
+    elif message.document and (message.document.mime_type or "").startswith("image/"):
+        media = message.document
+    if media is None:
+        await message.reply_text("ابعتلي صورة أو فيديو وأنا أعمله ملصق.")
+        return
+    if (getattr(media, "file_size", 0) or 0) > 20 * 1024 * 1024:
+        await message.reply_text("الملف كبير أوي. ابعت صورة أصغر أو مقطع أقصر.")
+        return
+    await message.chat.send_action(ChatAction.UPLOAD_PHOTO)
+    try:
+        tg_file = await context.bot.get_file(media.file_id)
+        with tempfile.TemporaryDirectory(prefix="sticker-src-") as td:
+            src = Path(td) / "input"
+            await tg_file.download_to_drive(str(src))
+            out = await stickers.make_sticker(src, animated=animated)
+            with out.open("rb") as fh:
+                await message.reply_sticker(sticker=fh)
+    except stickers.StickerError as exc:
+        await message.reply_text(f"معلش، {exc}")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("sticker failed: %s", type(exc).__name__)
+        await message.reply_text("حصلت مشكلة وأنا بعمل الملصق. جرب تاني.")
+
+
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    # Photos only matter as broadcast content, and only from the admin.
+    user = update.effective_user
+    if user and not is_allowed(user):
+        await update.effective_message.reply_text(config.NOT_ALLOWED_AR)
+        return
+    if await _sticker_wanted(context):
+        await _make_and_send_sticker(update, context, animated=False)
+        return
+    # Photos otherwise only matter as broadcast content, and only from the admin.
     if admin.is_admin(update):
         await admin.on_admin_photo(update, context)
+
+
+async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user and not is_allowed(user):
+        await update.effective_message.reply_text(config.NOT_ALLOWED_AR)
+        return
+    if await _sticker_wanted(context):
+        await _make_and_send_sticker(update, context, animated=True)
+
+
+async def cmd_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.user_data is not None:
+        context.user_data["await_sticker"] = time.time()
+    await update.effective_message.reply_text(STICKER_PROMPT)
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if user:
+        CHAT_HISTORY.pop(user.id, None)
+    await update.effective_message.reply_text("تمام ✅ مسحت المحادثة.")
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    current = (context.user_data.get("model") if context.user_data is not None else None) or ai.DEFAULT_MODEL
+    rows = [[Btn(("✅ " if m == current else "") + m, callback_data=f"model:{m}")] for m in ai.MODELS]
+    await update.effective_message.reply_text(
+        f"🤖 الموديل الحالي: {current}\nاختار موديل تاني:",
+        reply_markup=Kb(rows),
+    )
 
 
 # ---------------------------------------------------------------- download
@@ -570,9 +692,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if row.get("is_banned"):
         await q.answer("🚫 حسابك محظور", show_alert=True)
         return
+    if not is_allowed(user):
+        await q.answer("البوت ده مش متاح لك.", show_alert=True)
+        return
     await q.answer()
     msg = q.message
     kind, _, rest = data.partition(":")
+
+    if kind == "model":
+        if context.user_data is not None:
+            context.user_data["model"] = rest
+        await msg.reply_text(f"✅ الموديل بقى {rest}")
+        return
 
     if kind == "menu":
         if rest in ("video", "audio"):
@@ -588,6 +719,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 return
             context.user_data["await_caption"] = time.time()
             await msg.reply_text("📝 ابعت لينك الفيديو وأنا هجيبلك الوصف والهاشتاجات.")
+        elif rest == "sticker":
+            if context.user_data is not None:
+                context.user_data["await_sticker"] = time.time()
+            await msg.reply_text(STICKER_PROMPT)
+        elif rest == "ai":
+            await msg.reply_text(
+                "🤖 ابعتلي أي سؤال أو كلام وأنا أرد عليك.\n/reset بيمسح المحادثة · /model بيغيّر الموديل"
+                if ai.configured() else "🤖 الشات لسه مش متظبط على السيرفر."
+            )
         elif rest == "shortcuts":
             await msg.reply_text(SHORTCUTS_AR, parse_mode=ParseMode.HTML)
         elif rest == "help":
@@ -702,10 +842,14 @@ def build_app(store_: storemod.Store | None = None) -> Application:
     app.add_handler(CommandHandler("caption", cmd_caption))
     app.add_handler(CommandHandler("me", cmd_me))
     app.add_handler(CommandHandler("mydownloads", cmd_mydownloads))
+    app.add_handler(CommandHandler("sticker", cmd_sticker))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("admin", admin.cmd_admin))
     app.add_handler(CallbackQueryHandler(admin.on_callback, pattern=r"^adm:"))
     app.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(menu|hist|dl):"))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION | filters.Document.IMAGE, on_media))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     app.add_error_handler(on_error)
     return app
