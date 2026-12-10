@@ -4,10 +4,10 @@ name: telegram-bot
 # A run lives up to 5h50m; a new run is queued every 3 hours and waits behind the
 # running one (concurrency), so hand-offs are seconds and coverage is continuous.
 #
-# The database lives in data/bot.db inside the runner and is saved encrypted to the
-# bot-data branch (scripts/db_persist.py): restored at start, saved every 5 minutes
-# and on shutdown. The encryption key is derived from TELEGRAM_BOT_TOKEN, so the
-# public repo never holds readable user data.
+# The database lives in data/bot.db inside the runner and is saved encrypted to a
+# PRIVATE Supabase bucket (bot-backups) with an independent key (DB_KEY), restored at
+# start and saved every 5 minutes and on shutdown. Nothing about the database is
+# written to this public repo any more (scripts/db_persist.py, BOT_DB_STORE=supabase).
 
 on:
   schedule:
@@ -37,10 +37,12 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore the database
+      - name: Restore the database (private storage)
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
+          BOT_DB_STORE: supabase
+          DB_KEY: ${{ secrets.DB_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python scripts/db_persist.py restore
 
       - name: Self-check (database + handlers)
@@ -67,6 +69,10 @@ jobs:
           AI_MODEL: deepseek-v4.1-flash-1017
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
           GH_TOKEN: ${{ github.token }}
+          BOT_DB_STORE: supabase
+          DB_KEY: ${{ secrets.DB_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
           # Queue the next run after ~5h17m; it waits behind this one (concurrency)
           # and starts the moment this job ends, so hand-off does not depend on cron.
