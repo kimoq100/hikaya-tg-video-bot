@@ -21,6 +21,8 @@ os.environ["TELEGRAM_BOT_TOKEN"] = "123:test"
 from bot import access, ai, db, downloads, menus  # noqa: E402
 from bot.handlers import admin, chat, commands, menu, router  # noqa: E402
 
+REAL_COMPLETE = ai.complete
+
 ADMIN = 111
 GUEST = 222
 sent: list[str] = []
@@ -107,7 +109,7 @@ def main() -> None:
     # ١) القائمة الرئيسية فيها كل أقسام الوثيقة
     kb = menus.main_keyboard(is_admin=True)
     buttons = [b.text for row in kb.inline_keyboard for b in row]
-    check("القائمة فيها ١٤ قسم + لوحة المسؤول", len(buttons) == 14)
+    check("القائمة فيها تحميل + ذكاء اصطناعي + سجل + إعدادات + لوحة المسؤول", len(buttons) == 5)
     check("لوحة المسؤول ظاهرة للمسؤول", "لوحة تحكم المسؤول 🛠" in buttons)
     check("لوحة المسؤول مخفية عن غير المسؤول",
           all("لوحة تحكم" not in b.text for row in menus.main_keyboard(False).inline_keyboard for b in row))
@@ -119,9 +121,9 @@ def main() -> None:
     # ٣) التنقل والقوائم المتداخلة
     check("قسم التحميل", "تحميل من فين؟" in press("menu:dl"))
     check("شرح تيك توك", "تيك توك" in press("dl:tiktok"))
-    planned = press("soon:voice")
-    check("قسم لسه بيتجهز", "بيتجهز" in planned)
-    print("   ↳", planned.replace("\n", " | "))
+    check("مفيش أقسام فاضية في القائمة",
+          not any((b.callback_data or "").startswith("soon:")
+                  for row in menus.main_keyboard(True).inline_keyboard for b in row))
     check("رجوع للرئيسية", "أهلاً كريم" in press("menu:main"))
 
     # ٤) الذكاء الاصطناعي + الذاكرة في قاعدة البيانات
@@ -183,7 +185,34 @@ def main() -> None:
     run(admin.on_callback(FakeUpdate(FakeUser(GUEST), query=FakeQuery("adm:home", FakeUser(GUEST))), FakeContext()))
     check("غير المسؤول ممنوع من اللوحة", bool(alerts) and "مسؤول" in alerts[-1])
 
-    # ١٢) خدمة مقفولة
+    # ١٢) الموديل في صيانة: بنجرب بديل من غير رسايل مكررة
+    order = ai.attempt_order("claude-haiku-5.5")
+    check("الموديل المختار أول واحد في الترتيب", order[0] == "claude-haiku-5.5")
+    check("الترتيب فيه كل موديلات الخطة مرة واحدة", sorted(order) == sorted(ai.MODEL_IDS))
+    check("الافتراضي موديل مسموح", ai.DEFAULT_MODEL in ai.MODEL_IDS)
+    check("كلام الصيانة معناه نجرب بديل",
+          ai.try_next_model(200, "Model is currently undergoing scheduled maintenance"))
+    check("HTTP 503 معناه نجرب بديل", ai.try_next_model(503, ""))
+    check("مفتاح غلط مش بيجرب بدائل", not ai.try_next_model(401, "invalid api key"))
+
+    calls = []
+
+    async def fake_ask(model, messages, system, tokens):
+        calls.append(model)
+        if model == "claude-haiku-5.5":
+            return None, "maintenance", True
+        return "رد من " + model, "", False
+
+    real_ask, real_key, real_complete_fn = ai._ask, ai.API_KEY, ai.complete
+    ai._ask, ai.API_KEY, ai.complete = fake_ask, "test-key", REAL_COMPLETE
+    try:
+        out = run(ai.complete([{"role": "user", "content": "اهلا"}], model="claude-haiku-5.5"))
+    finally:
+        ai._ask, ai.API_KEY, ai.complete = real_ask, real_key, real_complete_fn
+    check("الرد جه من الموديل البديل", out.startswith("رد من ") and "claude-haiku-5.5" not in out)
+    check("جرّب موديلين بس", len(calls) == 2)
+
+    # ١٣) خدمة مقفولة
     db.set_setting("service.ai", "off")
     sent.clear()
     run(router.on_message(FakeUpdate(FakeUser(ADMIN), FakeMessage("سؤال")), FakeContext()))
