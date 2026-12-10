@@ -39,6 +39,8 @@ STATE_FILE = Path("/tmp/bot-db-restore.json")
 LOCK_FILE = Path("/tmp/bot-db-persist.lock")
 KEY_ENV = "BOT_DB_KEY"
 
+NOT_FOUND_WORDS = ("not_found", "not found", "does not exist", "no such object", "notfound")
+
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 BUCKET = os.getenv("BOT_DB_BUCKET", "bot-backups").strip()
@@ -116,16 +118,28 @@ def _sb_ready() -> bool:
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
+def _sb_auth_ok() -> bool:
+    """يتأكد إن المفتاح شغال فعلًا، عشان ما نفسرش غياب النسخة من رفض صلاحيات."""
+    status, _ = _sb_call("GET", f"/storage/v1/bucket/{BUCKET}")
+    return status == 200
+
+
 def _sb_download(dst: Path) -> tuple[bool, bool]:
-    """بيرجع (اتنزلت؟، في نسخة موجودة؟)."""
+    """بيرجع (اتنزلت؟، في نسخة موجودة؟).
+
+    الغياب مش بيتأكد غير لو الرد نفسه بيقول not found والمفتاح شغال.
+    أي 400/404 غامض أو مشكوك فيه = نسخة موجودة (منكتبش فوقها).
+    """
     status, body = _sb_call("GET", f"/storage/v1/object/{BUCKET}/{OBJECT}")
     if status == 200:
         dst.write_bytes(body)
         return True, True
-    if status in (400, 404):
-        log("مفيش نسخة في التخزين الخاص لسه")
+    text = body.decode("utf-8", "replace").lower()
+    looks_missing = status in (400, 404) and any(word in text for word in NOT_FOUND_WORDS)
+    if looks_missing and _sb_auth_ok():
+        log("مفيش نسخة في التخزين الخاص (الرد نفسه بيقول not found والمفتاح شغال)")
         return False, False
-    log(f"تنزيل النسخة الخاصة فشل: HTTP {status}")
+    log(f"حالة النسخة مش مؤكدة (HTTP {status}) — هنعاملها كموجودة ومش هنكتب فوقها")
     return False, True
 
 
