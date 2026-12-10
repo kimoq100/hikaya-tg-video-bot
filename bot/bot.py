@@ -106,9 +106,10 @@ def sub_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def back_keyboard() -> InlineKeyboardMarkup:
-    """Back to the download sub-menu, from a feature's instruction."""
-    return InlineKeyboardMarkup([[InlineKeyboardButton("رجوع ↩️", callback_data="menu:download")]])
+def back_keyboard(target: str) -> InlineKeyboardMarkup:
+    """A single رجوع button that goes one level up: a feature line returns to
+    its own sub-menu, a sub-menu (or the AI line) returns to the main menu."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton("رجوع ↩️", callback_data=target)]])
 
 
 def model_text(current: str) -> str:
@@ -341,7 +342,7 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _edit_menu(query.message, SUB_AR, sub_keyboard())
         return
     if data == "menu:ai":
-        await _edit_menu(query.message, AI_AR, back_keyboard())
+        await _edit_menu(query.message, AI_AR, back_keyboard("menu:main"))
         return
     if data.startswith("model:"):
         model_id = data.split(":", 1)[1]
@@ -352,7 +353,7 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = FEATURE_TEXT.get(data)
     if text:
-        await _edit_menu(query.message, text, back_keyboard())
+        await _edit_menu(query.message, text, back_keyboard("menu:download"))
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
