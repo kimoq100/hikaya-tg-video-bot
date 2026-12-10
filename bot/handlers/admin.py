@@ -52,8 +52,6 @@ def services_text() -> str:
     for key, label in db.BUILT_SERVICES.items():
         mark = "✅ شغالة" if db.service_on(key) else "⛔ مقفولة"
         lines.append(f"• {label}: {mark}")
-    lines += ["", "قيد التجهيز (هتظهر هنا لما تتبني):"]
-    lines += [f"• {label}" for label in db.PLANNED_SERVICES.values()]
     return "\n".join(lines)
 
 
