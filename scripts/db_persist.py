@@ -135,6 +135,11 @@ def restore() -> int:
     try:
         _openssl(True, enc_path, DB)
         HASH_FILE.write_text(_sha(DB), encoding="utf-8")
+    except subprocess.CalledProcessError as exc:
+        # نسخة تالفة مش هتوقف البوت: بنبدأ بقاعدة فاضية وبنسجل السبب
+        DB.unlink(missing_ok=True)
+        log(f"فك التشفير فشل، هنبدأ بقاعدة بيانات فاضية: {str(exc)[:200]}")
+        return 0
     finally:
         enc_path.unlink(missing_ok=True)
     log(f"رجّعنا قاعدة البيانات ({DB.stat().st_size} بايت)")
