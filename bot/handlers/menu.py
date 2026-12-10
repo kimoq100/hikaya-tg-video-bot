@@ -46,9 +46,6 @@ async def on_callback(update, context) -> None:
     if data == "menu:ai":
         await edit(query, menus.AI_AR, menus.ai_keyboard())
         return
-    if data == "menu:settings":
-        await edit(query, menus.SETTINGS_AR, menus.settings_keyboard())
-        return
 
     if data.startswith("dl:"):
         text = menus.FEATURE_TEXT.get(data)
