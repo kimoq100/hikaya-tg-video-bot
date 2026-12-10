@@ -1,7 +1,7 @@
-"""KARIM BOT - TikTok / Instagram video downloader.
+"""KARIM BOT - TikTok / Instagram / Facebook video downloader.
 
-Feature 1: send a TikTok or Instagram link, get the video back as a file.
-YouTube is refused on purpose. Anything else keeps the greeting.
+Feature 1: send a TikTok, Instagram or Facebook link, get the video back as a
+file. YouTube is refused on purpose. Anything else keeps the greeting.
 
 Run:  TELEGRAM_BOT_TOKEN=xxxx ADMIN_ID=123 python -m bot.bot
 """
@@ -15,8 +15,21 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-from telegram import BotCommandScopeChat, Update
-from telegram.ext import Application, ContextTypes, MessageHandler, filters
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from bot import config
 
@@ -26,10 +39,19 @@ log = logging.getLogger("bot")
 
 HELLO = (
     "أهلاً كريم 👋\n"
-    "ابعتلي لينك تيك توك أو إنستجرام وأنا أحمّلك الفيديو."
+    "ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك وأنا أحمّلك الفيديو."
 )
 
-YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام بس."
+START_AR = "أهلاً كريم 👋\nاختار من تحت، أو ابعتلي اللينك على طول."
+
+MENU_DOWNLOAD_AR = (
+    "ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك، وأنا أرجّعلك الفيديو ملف.\n"
+    "مثال: https://www.tiktok.com/@user/video/1234567890"
+)
+
+MENU_YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس."
+
+YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
 DOWNLOADING_AR = "بجيب الفيديو... ⏳"
 FAIL_AR = "معلش، مقدرتش أحمّل الفيديو ده 😕\nاتأكد إن اللينك شغال والحساب عام، وجرب تاني."
 TOO_BIG_AR = "الفيديو أكبر من 50 ميجا، وتليجرام مش بيقبل حجم ده من البوت."
@@ -39,13 +61,25 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 TIKTOK_DOMAINS = ("tiktok.com", "tiktokv.com")
 INSTAGRAM_DOMAINS = ("instagram.com", "instagr.am")
+FACEBOOK_DOMAINS = ("facebook.com", "fb.watch", "fb.com")
 YOUTUBE_DOMAINS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+
+# yt-dlp has no extractor for fb.watch or facebook.com/share/... links: follow
+# them to the real video URL first.
+FACEBOOK_SHORT_HOSTS = ("fb.watch",)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 
 class TooBig(Exception):
     """The video is over the Telegram upload limit."""
+
+
+def menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("تحميل فيديو 📥", callback_data="menu:download")],
+        [InlineKeyboardButton("يوتيوب؟ 🚫", callback_data="menu:youtube")],
+    ])
 
 
 def is_allowed(user) -> bool:
@@ -65,22 +99,47 @@ def _in(host: str, domains: tuple[str, ...]) -> bool:
 
 
 def classify(text: str) -> tuple[str | None, str | None]:
-    """Return (kind, url) for the first TikTok, Instagram or YouTube link in text."""
+    """Return (kind, url) for the first TikTok, Instagram, Facebook or YouTube link."""
     for match in URL_RE.findall(text or ""):
         host = _host(match)
         if _in(host, TIKTOK_DOMAINS):
             return "tiktok", match
         if _in(host, INSTAGRAM_DOMAINS):
             return "instagram", match
+        if _in(host, FACEBOOK_DOMAINS):
+            return "facebook", match
         if _in(host, YOUTUBE_DOMAINS):
             return "youtube", match
     return None, None
+
+
+def _resolve_facebook(url: str) -> str:
+    """Follow fb.watch / facebook.com/share/... to the real video URL."""
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.geturl() or url
+    except Exception:
+        return url
+
+
+def _prepare_url(url: str) -> str:
+    host = _host(url)
+    if _in(host, FACEBOOK_SHORT_HOSTS) or "/share/" in urlparse(url).path:
+        return _resolve_facebook(url)
+    return url
 
 
 def _download(url: str, outdir: Path) -> Path:
     """Download one video into outdir with yt-dlp. Blocking: runs in a thread."""
     import yt_dlp
 
+    url = _prepare_url(url)
     opts = {
         "outtmpl": str(outdir / "%(id).40s.%(ext)s"),
         "format": "bv*+ba/b",
@@ -156,6 +215,29 @@ async def _handle_link(message, url: str) -> None:
             pass
 
 
+async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    if not is_allowed(user):
+        await message.reply_text(config.NOT_ALLOWED_AR)
+        return
+    await message.reply_text(START_AR, reply_markup=menu_keyboard())
+
+
+async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+    if not is_allowed(query.from_user):
+        await query.answer(config.NOT_ALLOWED_AR, show_alert=True)
+        return
+    await query.answer()
+    text = MENU_YOUTUBE_AR if query.data == "menu:youtube" else MENU_DOWNLOAD_AR
+    await query.message.reply_text(text, reply_markup=menu_keyboard())
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
@@ -169,25 +251,28 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if kind == "youtube":
         await message.reply_text(YOUTUBE_AR)
         return
-    if kind in ("tiktok", "instagram") and url:
+    if kind in ("tiktok", "instagram", "facebook") and url:
         await _handle_link(message, url)
         return
 
-    await message.reply_text(HELLO)
+    await message.reply_text(HELLO, reply_markup=menu_keyboard())
 
 
 async def post_init(app: Application) -> None:
-    """Leave the slash-command menu empty, for everyone and for the admin chat."""
+    """Show /start in the command menu, for everyone and for the admin chat."""
+    commands = [BotCommand("start", "القائمة")]
     try:
-        await app.bot.delete_my_commands()
+        await app.bot.set_my_commands(commands)
         if config.ADMIN_ID:
-            await app.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=config.ADMIN_ID))
+            await app.bot.set_my_commands(commands, scope=BotCommandScopeChat(chat_id=config.ADMIN_ID))
     except Exception as exc:  # never block startup on the menu
-        log.warning("delete_my_commands failed: %s", type(exc).__name__)
+        log.warning("set_my_commands failed: %s", type(exc).__name__)
 
 
 def build_app() -> Application:
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+    app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CallbackQueryHandler(on_menu))
     app.add_handler(MessageHandler(filters.ALL, on_message))
     return app
 
@@ -195,7 +280,7 @@ def build_app() -> Application:
 def main() -> None:
     if not config.BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN مش متظبط. حطّه في متغيرات البيئة، ومتحطوش في الكود ولا في الشات.")
-    log.info("bot starting (TikTok/Instagram download)")
+    log.info("bot starting (TikTok/Instagram/Facebook download + menu)")
     build_app().run_polling(drop_pending_updates=True)
 
 
