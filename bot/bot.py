@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from telegram.error import BadRequest
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -43,20 +44,21 @@ HELLO = (
 )
 
 START_AR = "أهلاً كريم 👋\nاختار من تحت، أو ابعتلي اللينك على طول."
+SUB_AR = "تحميل من فين؟"
 
-# One button per feature that actually exists, plus the YouTube note.
-MENU = [
-    ("تحميل من تيك توك", "menu:tiktok"),
-    ("تحميل من إنستجرام", "menu:instagram"),
-    ("تحميل من فيسبوك", "menu:facebook"),
-    ("يوتيوب؟", "menu:youtube"),
+# Sub-menu: one entry per feature that actually exists, plus the YouTube note.
+FEATURES = [
+    ("تيك توك", "dl:tiktok"),
+    ("إنستجرام", "dl:instagram"),
+    ("فيسبوك", "dl:facebook"),
+    ("يوتيوب؟", "dl:youtube"),
 ]
 
-MENU_TEXT = {
-    "menu:tiktok": "ابعتلي لينك تيك توك وأنا أرجّعلك الفيديو ملف.",
-    "menu:instagram": "ابعتلي لينك إنستجرام (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
-    "menu:facebook": "ابعتلي لينك فيسبوك (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
-    "menu:youtube": "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس.",
+FEATURE_TEXT = {
+    "dl:tiktok": "ابعتلي لينك تيك توك وأنا أرجّعلك الفيديو ملف.",
+    "dl:instagram": "ابعتلي لينك إنستجرام (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
+    "dl:facebook": "ابعتلي لينك فيسبوك (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
+    "dl:youtube": "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس.",
 }
 
 YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
@@ -83,10 +85,31 @@ class TooBig(Exception):
     """The video is over the Telegram upload limit."""
 
 
-def menu_keyboard() -> InlineKeyboardMarkup:
+def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(label, callback_data=data)] for label, data in MENU
+        [InlineKeyboardButton("تحميل 📥", callback_data="menu:download")],
     ])
+
+
+def sub_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(label, callback_data=data)] for label, data in FEATURES]
+    rows.append([InlineKeyboardButton("رجوع ↩️", callback_data="menu:back")])
+    return InlineKeyboardMarkup(rows)
+
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    """Back to the sub-menu, from a feature's instruction."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton("رجوع ↩️", callback_data="menu:download")]])
+
+
+async def _edit_menu(message, text: str, keyboard: InlineKeyboardMarkup) -> None:
+    try:
+        await message.edit_text(text, reply_markup=keyboard)
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.warning("menu edit failed: %s", str(exc)[:120])
+    except Exception as exc:
+        log.warning("menu edit failed: %s", type(exc).__name__)
 
 
 def is_allowed(user) -> bool:
@@ -230,7 +253,7 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_allowed(user):
         await message.reply_text(config.NOT_ALLOWED_AR)
         return
-    await message.reply_text(START_AR, reply_markup=menu_keyboard())
+    await message.reply_text(START_AR, reply_markup=main_keyboard())
 
 
 async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -240,11 +263,17 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_allowed(query.from_user):
         await query.answer(config.NOT_ALLOWED_AR, show_alert=True)
         return
+    data = query.data or ""
     await query.answer()
-    text = MENU_TEXT.get(query.data or "")
-    if not text:
+    if data == "menu:download":
+        await _edit_menu(query.message, SUB_AR, sub_keyboard())
         return
-    await query.message.reply_text(text, reply_markup=menu_keyboard())
+    if data == "menu:back":
+        await _edit_menu(query.message, START_AR, main_keyboard())
+        return
+    text = FEATURE_TEXT.get(data)
+    if text:
+        await _edit_menu(query.message, text, back_keyboard())
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -264,7 +293,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _handle_link(message, url)
         return
 
-    await message.reply_text(HELLO, reply_markup=menu_keyboard())
+    await message.reply_text(HELLO, reply_markup=main_keyboard())
 
 
 async def post_init(app: Application) -> None:
