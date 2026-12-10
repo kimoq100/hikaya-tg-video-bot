@@ -1,0 +1,26 @@
+name: migrate-backup
+
+# نقل نسخة قاعدة البيانات من الفرع العام bot-data إلى التخزين الخاص بمفتاح مستقل.
+# بيتشغل يدوي مرة واحدة، وبيتحقق من النسخة بعد الرفع قبل أي حذف.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Migrate the encrypted backup to private storage
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          DB_KEY: ${{ secrets.DB_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: python scripts/migrate_backup.py
