@@ -1,8 +1,10 @@
-"""حفظ قاعدة البيانات على فرع bot-data في الريبو واسترجاعها.
+"""حفظ قاعدة البيانات في تخزين خاص واسترجاعها.
 
-GitHub Actions بيبدأ كل جوب من غير أي ملفات، فقاعدة البيانات لازم تترفع مع كل
-جوب وترجع في اللي بعده. الريبو عام، فالداتابيز بتتخزن مشفرة بمفتاح مشتق من
-توكن البوت (TELEGRAM_BOT_TOKEN) — المفتاح نفسه مش موجود في الريبو.
+في وضع "supabase" النسخة بتتخزن مشفرة في باكت خاص (bot-backups) بمفتاح مستقل
+(DB_KEY) مش مشتق من توكن البوت، ومفيش أي كتابة على الريبو.
+
+وفي وضع "git" (القديم) النسخة كانت بتتحفظ على فرع bot-data في الريبو العام
+بمفتاح مشتق من توكن البوت — سايبينه للقراءة وقت النقل بس.
 
 الاستخدام:
     python scripts/db_persist.py restore   # قبل تشغيل البوت
@@ -13,15 +15,19 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DB = Path(os.getenv("BOT_DB_PATH", "data/bot.db"))
+STORE = os.getenv("BOT_DB_STORE", "git").strip().lower() or "git"
 BRANCH = os.getenv("BOT_DB_BRANCH", "bot-data")
 REPO = os.getenv("GITHUB_REPOSITORY", "").strip()
 TOKEN = os.getenv("GH_TOKEN", "").strip()
@@ -31,6 +37,11 @@ HASH_FILE = Path("/tmp/bot-db-last.sha")
 LOCK_FILE = Path("/tmp/bot-db-persist.lock")
 KEY_ENV = "BOT_DB_KEY"
 
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+BUCKET = os.getenv("BOT_DB_BUCKET", "bot-backups").strip()
+OBJECT = os.getenv("BOT_DB_OBJECT", "bot.db.enc").strip()
+
 GIT_ID = ["-c", "user.name=karim-ai-bot", "-c", "user.email=bot@users.noreply.github.com"]
 
 
@@ -38,12 +49,127 @@ def log(message: str) -> None:
     print(f"[db] {message}", flush=True)
 
 
-def _key() -> str:
+def _key_new() -> str:
+    """المفتاح المستقل للتخزين الخاص (مش مشتق من توكن البوت)."""
+    secret = os.getenv("DB_KEY", "").strip()
+    if not secret:
+        raise SystemExit("DB_KEY مش موجود، مش هينفع نشفر النسخة الخاصة")
+    return hashlib.sha256(("karim-bot-db-v1:" + secret).encode()).hexdigest()
+
+
+def _key_old() -> str:
+    """مفتاح النسخة القديمة على الفرع العام (توكن البوت)."""
     secret = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not secret:
-        raise SystemExit("TELEGRAM_BOT_TOKEN مش موجود، مش هينفع نشفر قاعدة البيانات")
+        raise SystemExit("TELEGRAM_BOT_TOKEN مش موجود، مش هينفع نقرا النسخة القديمة")
     return hashlib.sha256(("karim-ai-bot-v2:" + secret).encode()).hexdigest()
 
+
+def _openssl(decrypt: bool, src: Path, dst: Path, passphrase: str) -> None:
+    args = ["openssl", "enc"]
+    if decrypt:
+        args.append("-d")
+    args += ["-aes-256-cbc", "-pbkdf2", "-salt", "-pass", f"env:{KEY_ENV}", "-in", str(src), "-out", str(dst)]
+    env = {**os.environ, KEY_ENV: passphrase}
+    subprocess.run(args, check=True, capture_output=True, env=env)
+
+
+# ---------- التخزين الخاص (Supabase Storage) ----------
+
+def _sb_call(method: str, path: str, data: bytes | None = None,
+             headers: dict | None = None) -> tuple[int, bytes]:
+    head = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}
+    if headers:
+        head.update(headers)
+    request = urllib.request.Request(SUPABASE_URL + path, method=method, data=data, headers=head)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except Exception as exc:
+        return 0, str(exc).encode()
+
+
+def _sb_ready() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_KEY)
+
+
+def _sb_download(dst: Path) -> bool:
+    """بيرجع True لو النسخة موجودة واتنزلت."""
+    status, body = _sb_call("GET", f"/storage/v1/object/{BUCKET}/{OBJECT}")
+    if status == 200:
+        dst.write_bytes(body)
+        return True
+    if status in (400, 404):
+        log("مفيش نسخة في التخزين الخاص لسه")
+        return False
+    log(f"تنزيل النسخة الخاصة فشل: HTTP {status}")
+    return False
+
+
+def _sb_upload(src: Path) -> bool:
+    status, body = _sb_call(
+        "POST",
+        f"/storage/v1/object/{BUCKET}/{OBJECT}",
+        src.read_bytes(),
+        {"Content-Type": "application/octet-stream", "x-upsert": "true"},
+    )
+    if status in (200, 201):
+        return True
+    log(f"رفع النسخة الخاصة فشل: HTTP {status} {body[:160]}")
+    return False
+
+
+def _supabase_restore() -> bool:
+    if not _sb_ready():
+        raise SystemExit("SUPABASE_URL أو SUPABASE_SERVICE_ROLE_KEY مش موجودين")
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        enc = Path(tmp) / "bot.db.enc"
+        if not _sb_download(enc):
+            return False
+        try:
+            _openssl(True, enc, DB, _key_new())
+        except subprocess.CalledProcessError as exc:
+            DB.unlink(missing_ok=True)
+            log(f"فك تشفير النسخة الخاصة فشل، هنبدأ بقاعدة بيانات فاضية: {str(exc)[:200]}")
+            return False
+    HASH_FILE.write_text(_sha(DB), encoding="utf-8")
+    log(f"رجّعنا قاعدة البيانات من التخزين الخاص ({DB.stat().st_size} بايت)")
+    return True
+
+
+def _supabase_save() -> int:
+    if not DB.exists():
+        log("مفيش قاعدة بيانات لسه")
+        return 0
+    if not _sb_ready():
+        raise SystemExit("SUPABASE_URL أو SUPABASE_SERVICE_ROLE_KEY مش موجودين")
+    LOCK_FILE.touch(exist_ok=True)
+    with LOCK_FILE.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("فيه عملية حفظ شغالة، هنستنى المرة الجاية")
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.db"
+            enc = Path(tmp) / "snap.enc"
+            _snapshot(snap)
+            digest = _sha(snap)
+            if HASH_FILE.exists() and HASH_FILE.read_text(encoding="utf-8").strip() == digest:
+                log("مفيش تغيير في قاعدة البيانات")
+                return 0
+            _openssl(False, snap, enc, _key_new())
+            if not _sb_upload(enc):
+                return 1
+            HASH_FILE.write_text(digest, encoding="utf-8")
+            log(f"اترفعت نسخة للتخزين الخاص ({DB.stat().st_size} بايت)")
+            return 0
+
+
+# ---------- فرع bot-data (الوضع القديم، للقراءة وقت النقل بس) ----------
 
 def _repo_url() -> str:
     override = os.getenv("BOT_DB_REMOTE", "").strip()
@@ -64,15 +190,6 @@ def _git(args: list[str], cwd: Path | None = None, check: bool = True) -> subpro
         text=True,
         check=check,
     )
-
-
-def _openssl(decrypt: bool, src: Path, dst: Path) -> None:
-    args = ["openssl", "enc"]
-    if decrypt:
-        args.append("-d")
-    args += ["-aes-256-cbc", "-pbkdf2", "-salt", "-pass", f"env:{KEY_ENV}", "-in", str(src), "-out", str(dst)]
-    env = {**os.environ, KEY_ENV: _key()}
-    subprocess.run(args, check=True, capture_output=True, env=env)
 
 
 def _snapshot(dst: Path) -> None:
@@ -110,15 +227,15 @@ def _ensure_work() -> None:
     _git(["remote", "add", "origin", _repo_url()], cwd=WORK)
 
 
-def restore() -> int:
+def _git_restore() -> bool:
     if not REPO and not os.getenv("BOT_DB_REMOTE"):
         log("مفيش GITHUB_REPOSITORY — هنبدأ بقاعدة بيانات فاضية")
-        return 0
+        return False
     _ensure_work()
     fetched = _git(["fetch", "--depth", "1", _repo_url(), BRANCH], cwd=WORK, check=False)
     if fetched.returncode != 0:
         log("مفيش نسخة محفوظة على الفرع، هنبدأ من الأول")
-        return 0
+        return False
     DB.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(suffix=".enc", delete=False) as tmp:
         enc_path = Path(tmp.name)
@@ -131,22 +248,21 @@ def restore() -> int:
     if show.returncode != 0:
         enc_path.unlink(missing_ok=True)
         log("الفرع موجود من غير ملف قاعدة بيانات")
-        return 0
+        return False
     try:
-        _openssl(True, enc_path, DB)
+        _openssl(True, enc_path, DB, _key_old())
         HASH_FILE.write_text(_sha(DB), encoding="utf-8")
     except subprocess.CalledProcessError as exc:
-        # نسخة تالفة مش هتوقف البوت: بنبدأ بقاعدة فاضية وبنسجل السبب
         DB.unlink(missing_ok=True)
         log(f"فك التشفير فشل، هنبدأ بقاعدة بيانات فاضية: {str(exc)[:200]}")
-        return 0
+        return False
     finally:
         enc_path.unlink(missing_ok=True)
-    log(f"رجّعنا قاعدة البيانات ({DB.stat().st_size} بايت)")
-    return 0
+    log(f"رجّعنا قاعدة البيانات من الفرع القديم ({DB.stat().st_size} بايت)")
+    return True
 
 
-def save() -> int:
+def _git_save() -> int:
     if not DB.exists():
         log("مفيش قاعدة بيانات لسه")
         return 0
@@ -162,8 +278,7 @@ def save() -> int:
             snap = Path(tmp) / "snap.db"
             enc = Path(tmp) / "snap.enc"
             _snapshot(snap)
-            _openssl(False, snap, enc)
-            # البصمة على المحتوى نفسه مش على الملف المشفر، لأن التشفير بيغير كل مرة
+            _openssl(False, snap, enc, _key_old())
             digest = _sha(snap)
             if HASH_FILE.exists() and HASH_FILE.read_text(encoding="utf-8").strip() == digest:
                 log("مفيش تغيير في قاعدة البيانات")
@@ -191,12 +306,33 @@ def save() -> int:
             return 0
 
 
+def restore() -> int:
+    if STORE == "supabase":
+        if _supabase_restore():
+            return 0
+        # جسر وقت النقل بس: لو التخزين الخاص لسه فاضي نقرا الفرع القديم مرة واحدة
+        log("هنحاول نقرا من الفرع القديم مرة واحدة")
+        _git_restore()
+        return 0
+    _git_restore()
+    return 0
+
+
+def save() -> int:
+    if STORE == "supabase":
+        return _supabase_save()
+    return _git_save()
+
+
 def main() -> int:
     action = sys.argv[1] if len(sys.argv) > 1 else "save"
     if action == "restore":
         return restore()
     if action == "save":
         return save()
+    if action == "info":
+        print(json.dumps({"store": STORE, "bucket": BUCKET, "object": OBJECT, "db": str(DB)}))
+        return 0
     print("استخدم: restore أو save")
     return 2
 
