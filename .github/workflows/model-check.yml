@@ -23,4 +23,5 @@ jobs:
       - name: Check models with a synthetic prompt
         env:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
         run: python scripts/model_check.py
