@@ -1,9 +1,10 @@
-"""KARIM BOT - TikTok / Instagram / Facebook video downloader.
+"""KARIM BOT - video downloads and AI chat.
 
-Feature 1: send a TikTok, Instagram or Facebook link, get the video back as a
-file. YouTube is refused on purpose. Anything else keeps the greeting.
+/start opens a menu: تحميل (تيك توك / إنستجرام / فيسبوك) and اسألني (AI chat).
+YouTube is refused on purpose. Any other text goes to FreeModel.
+/reset clears the AI memory, /model switches between the five free models.
 
-Run:  TELEGRAM_BOT_TOKEN=xxxx ADMIN_ID=123 python -m bot.bot
+Run:  TELEGRAM_BOT_TOKEN=xxxx ADMIN_ID=123 AI_API_KEY=xxxx python -m bot.bot
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-from telegram.error import BadRequest
 from telegram import (
     BotCommand,
     BotCommandScopeChat,
@@ -23,6 +23,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -32,19 +33,22 @@ from telegram.ext import (
     filters,
 )
 
-from bot import config
+from bot import ai, config
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
-HELLO = (
-    "أهلاً كريم 👋\n"
-    "ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك وأنا أحمّلك الفيديو."
-)
-
 START_AR = "أهلاً كريم 👋\nاختار من تحت، أو ابعتلي اللينك على طول."
 SUB_AR = "تحميل من فين؟"
+AI_AR = "ابعتلي سؤالك وأنا أرد عليك 🤖\n/reset يمسح الذاكرة، /model يغيّر الموديل."
+RESET_AR = "تم، بدأنا من الأول ✅"
+NOT_CONFIGURED_AR = "الذكاء الاصطناعي مش متظبط على السيرفر."
+
+YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
+DOWNLOADING_AR = "بجيب الفيديو... ⏳"
+FAIL_AR = "معلش، مقدرتش أحمّل الفيديو ده 😕\nاتأكد إن اللينك شغال والحساب عام، وجرب تاني."
+TOO_BIG_AR = "الفيديو أكبر من 50 ميجا، وتليجرام مش بيقبل حجم ده من البوت."
 
 # Sub-menu: one entry per feature that actually exists, plus the YouTube note.
 FEATURES = [
@@ -61,11 +65,6 @@ FEATURE_TEXT = {
     "dl:youtube": "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس.",
 }
 
-YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
-DOWNLOADING_AR = "بجيب الفيديو... ⏳"
-FAIL_AR = "معلش، مقدرتش أحمّل الفيديو ده 😕\nاتأكد إن اللينك شغال والحساب عام، وجرب تاني."
-TOO_BIG_AR = "الفيديو أكبر من 50 ميجا، وتليجرام مش بيقبل حجم ده من البوت."
-
 # Telegram Bot API refuses uploads above 50 MB.
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
@@ -80,26 +79,49 @@ FACEBOOK_SHORT_HOSTS = ("fb.watch",)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
+# Chat memory: how many user+assistant pairs to keep per person.
+HISTORY_TURNS = 8
+USER_STATE: dict[int, dict] = {}
+
 
 class TooBig(Exception):
     """The video is over the Telegram upload limit."""
 
 
+def is_allowed(user) -> bool:
+    allowed = config.ALLOWED_USER_IDS
+    return not allowed or user.id in allowed
+
+
 def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("تحميل 📥", callback_data="menu:download")],
+        [InlineKeyboardButton("اسألني 🤖", callback_data="menu:ai")],
     ])
 
 
 def sub_keyboard() -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(label, callback_data=data)] for label, data in FEATURES]
-    rows.append([InlineKeyboardButton("رجوع ↩️", callback_data="menu:back")])
+    rows.append([InlineKeyboardButton("رجوع ↩️", callback_data="menu:main")])
     return InlineKeyboardMarkup(rows)
 
 
 def back_keyboard() -> InlineKeyboardMarkup:
-    """Back to the sub-menu, from a feature's instruction."""
+    """Back to the download sub-menu, from a feature's instruction."""
     return InlineKeyboardMarkup([[InlineKeyboardButton("رجوع ↩️", callback_data="menu:download")]])
+
+
+def model_text(current: str) -> str:
+    return f"الموديل الحالي: {ai.MODEL_LABELS.get(current, current)}\nاختار موديل تاني:"
+
+
+def model_keyboard(current: str) -> InlineKeyboardMarkup:
+    rows = []
+    for model_id, label in ai.MODELS:
+        mark = "✅ " if model_id == current else ""
+        rows.append([InlineKeyboardButton(mark + label, callback_data=f"model:{model_id}")])
+    rows.append([InlineKeyboardButton("رجوع ↩️", callback_data="menu:main")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _edit_menu(message, text: str, keyboard: InlineKeyboardMarkup) -> None:
@@ -112,9 +134,12 @@ async def _edit_menu(message, text: str, keyboard: InlineKeyboardMarkup) -> None
         log.warning("menu edit failed: %s", type(exc).__name__)
 
 
-def is_allowed(user) -> bool:
-    allowed = config.ALLOWED_USER_IDS
-    return not allowed or user.id in allowed
+def _state(user_id: int) -> dict:
+    state = USER_STATE.get(user_id)
+    if state is None:
+        state = {"model": ai.DEFAULT_MODEL, "messages": []}
+        USER_STATE[user_id] = state
+    return state
 
 
 def _host(url: str) -> str:
@@ -245,6 +270,25 @@ async def _handle_link(message, url: str) -> None:
             pass
 
 
+async def _ai_reply(message, user_id: int, text: str) -> None:
+    if not ai.configured():
+        await message.reply_text(NOT_CONFIGURED_AR)
+        return
+    state = _state(user_id)
+    messages = [*state["messages"], {"role": "user", "content": text}]
+    try:
+        await message.chat.send_action("typing")
+    except Exception:
+        pass
+    try:
+        answer = await ai.complete(messages, state["model"])
+    except ai.AIError as exc:
+        await message.reply_text(str(exc))
+        return
+    state["messages"] = [*messages, {"role": "assistant", "content": answer}][-HISTORY_TURNS * 2:]
+    await message.reply_text(answer or "…")
+
+
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     message = update.effective_message
@@ -256,6 +300,30 @@ async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await message.reply_text(START_AR, reply_markup=main_keyboard())
 
 
+async def on_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    if not is_allowed(user):
+        await message.reply_text(config.NOT_ALLOWED_AR)
+        return
+    _state(user.id)["messages"] = []
+    await message.reply_text(RESET_AR)
+
+
+async def on_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    if not is_allowed(user):
+        await message.reply_text(config.NOT_ALLOWED_AR)
+        return
+    current = _state(user.id)["model"]
+    await message.reply_text(model_text(current), reply_markup=model_keyboard(current))
+
+
 async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
@@ -265,11 +333,22 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     data = query.data or ""
     await query.answer()
+
+    if data == "menu:main":
+        await _edit_menu(query.message, START_AR, main_keyboard())
+        return
     if data == "menu:download":
         await _edit_menu(query.message, SUB_AR, sub_keyboard())
         return
-    if data == "menu:back":
-        await _edit_menu(query.message, START_AR, main_keyboard())
+    if data == "menu:ai":
+        await _edit_menu(query.message, AI_AR, back_keyboard())
+        return
+    if data.startswith("model:"):
+        model_id = data.split(":", 1)[1]
+        if model_id in ai.MODEL_IDS:
+            _state(query.from_user.id)["model"] = model_id
+        current = _state(query.from_user.id)["model"]
+        await _edit_menu(query.message, model_text(current), model_keyboard(current))
         return
     text = FEATURE_TEXT.get(data)
     if text:
@@ -293,12 +372,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _handle_link(message, url)
         return
 
-    await message.reply_text(HELLO, reply_markup=main_keyboard())
+    await _ai_reply(message, user.id, message.text or "")
 
 
 async def post_init(app: Application) -> None:
-    """Show /start in the command menu, for everyone and for the admin chat."""
-    commands = [BotCommand("start", "القائمة")]
+    """Show the bot's commands in the command menu."""
+    commands = [
+        BotCommand("start", "القائمة"),
+        BotCommand("reset", "مسح ذاكرة المحادثة"),
+        BotCommand("model", "تغيير موديل الذكاء الاصطناعي"),
+    ]
     try:
         await app.bot.set_my_commands(commands)
         if config.ADMIN_ID:
@@ -310,6 +393,8 @@ async def post_init(app: Application) -> None:
 def build_app() -> Application:
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("reset", on_reset))
+    app.add_handler(CommandHandler("model", on_model))
     app.add_handler(CallbackQueryHandler(on_menu))
     app.add_handler(MessageHandler(filters.ALL, on_message))
     return app
@@ -318,7 +403,7 @@ def build_app() -> Application:
 def main() -> None:
     if not config.BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN مش متظبط. حطّه في متغيرات البيئة، ومتحطوش في الكود ولا في الشات.")
-    log.info("bot starting (TikTok/Instagram/Facebook download + menu)")
+    log.info("bot starting (downloads + AI chat)")
     build_app().run_polling(drop_pending_updates=True)
 
 
