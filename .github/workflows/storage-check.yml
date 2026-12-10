@@ -1,0 +1,25 @@
+name: storage-check
+
+# فحص مكان النسخ الاحتياطي الخاص ببيانات وهمية بس (مش محادثات).
+# بيتشغل يدوي من تبويب Actions، وبيتأكد إن الرفع والتنزيل شغالين وإن الباكت خاص.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the private backup bucket with dummy data
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python scripts/storage_check.py
