@@ -1,8 +1,13 @@
 name: telegram-bot
 
-# Keeps the Telegram downloader bot running on GitHub's free public-repo runners.
+# Keeps the Telegram bot running on GitHub's free public-repo runners.
 # A run lives up to 5h50m; a new run is queued every 3 hours and waits behind the
 # running one (concurrency), so hand-offs are seconds and coverage is continuous.
+#
+# The database lives in data/bot.db inside the runner and is saved encrypted to the
+# bot-data branch (scripts/db_persist.py): restored at start, saved every 5 minutes
+# and on shutdown. The encryption key is derived from TELEGRAM_BOT_TOKEN, so the
+# public repo never holds readable user data.
 
 on:
   schedule:
@@ -10,7 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   actions: write
 
 concurrency:
@@ -37,6 +42,20 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore the database
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/db_persist.py restore
+
+      - name: Self-check (database + handlers)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ADMIN_ID: ${{ secrets.ADMIN_ID }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_MODEL: claude-haiku-5.5
+        run: python -m bot.bot --selfcheck
+
       - name: Run the bot (auto-restart on crash)
         env:
           PYTHONUNBUFFERED: "1"
@@ -44,13 +63,19 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_MODEL: claude-haiku-5.5
           ADMIN_ID: ${{ secrets.ADMIN_ID }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # Queue the next run after ~5h17m; it waits behind this one (concurrency)
           # and starts the moment this job ends, so hand-off does not depend on cron.
           ( sleep 19000; gh workflow run telegram-bot.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" ) &
+
+          # Save the database every 5 minutes, so a hard kill loses minutes not hours.
+          ( while true; do sleep 300; python scripts/db_persist.py save || echo "db save failed"; done ) &
+
+          # Save on shutdown too (cancelled run, timeout, or step end).
+          trap 'python scripts/db_persist.py save || echo "db save failed"; exit 0' TERM INT
+          trap 'python scripts/db_persist.py save || true' EXIT
+
           while true; do
             python -m bot.bot
             echo "bot exited with code $?; restarting in 5s"

@@ -59,14 +59,22 @@ def _parse(body: str) -> dict:
         raise AIError("رد غير مفهوم من السيرفر، جرب تاني.") from exc
 
 
-async def complete(messages: list[dict], model: str | None = None) -> str:
+async def complete(
+    messages: list[dict],
+    model: str | None = None,
+    instructions: str | None = None,
+    max_tokens: int | None = None,
+) -> str:
     """Send the conversation to FreeModel and return the reply text."""
     if not API_KEY:
         raise AIError("مفتاح الذكاء الاصطناعي مش متظبط على السيرفر.")
+    system = SYSTEM_PROMPT
+    if instructions:
+        system = f"{system}\n\nتعليمات إضافية من صاحب الحساب: {instructions}"
     payload = {
         "model": model or DEFAULT_MODEL,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
-        "max_tokens": MAX_TOKENS,
+        "messages": [{"role": "system", "content": system}, *messages],
+        "max_tokens": max_tokens or MAX_TOKENS,
         "stream": False,
     }
     headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}

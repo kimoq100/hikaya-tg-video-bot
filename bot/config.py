@@ -1,11 +1,9 @@
-"""Configuration read from environment variables only.
-
-The bot token is never written in the code and never sent in chat.
-"""
+"""الإعدادات: من متغيرات البيئة بس، ومفيش أي سر مكتوب في الكود."""
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 
 def _int(name: str, default: int) -> int:
@@ -27,9 +25,13 @@ def _ids(name: str) -> set[int]:
 
 BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_ID: int = _int("ADMIN_ID", 0)
+# قائمة سماح إضافية (اختياري): لو حبيت تفتح البوت لناس معينة من غير ما تغير وضع الإتاحة.
 ALLOWED_USER_IDS: set[int] = _ids("ALLOWED_USER_IDS")
-# Private by default: with no explicit allow-list, only the admin account may use the bot.
-if not ALLOWED_USER_IDS and ADMIN_ID:
-    ALLOWED_USER_IDS = {ADMIN_ID}
+
+# مكان قاعدة البيانات. على GitHub Actions بيتعملها نسخة على فرع bot-data وبترجع في أول كل جوب.
+DB_PATH = Path(os.getenv("BOT_DB_PATH", "data/bot.db"))
+DB_BRANCH = os.getenv("BOT_DB_BRANCH", "bot-data")
+
+BOT_VERSION = "2.0 — المرحلة الأولى"
 
 NOT_ALLOWED_AR = "البوت ده مش متاح لك."
