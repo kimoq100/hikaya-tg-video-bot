@@ -34,6 +34,7 @@ TOKEN = os.getenv("GH_TOKEN", "").strip()
 WORK = Path(os.getenv("BOT_DB_WORK", "/tmp/bot-data-repo"))
 ENC_REL = "data/bot.db.enc"
 HASH_FILE = Path("/tmp/bot-db-last.sha")
+STATE_FILE = Path("/tmp/bot-db-restore.json")
 LOCK_FILE = Path("/tmp/bot-db-persist.lock")
 KEY_ENV = "BOT_DB_KEY"
 
@@ -91,27 +92,38 @@ def _sb_call(method: str, path: str, data: bytes | None = None,
         return 0, str(exc).encode()
 
 
+def _state_write(restored: bool, remote_present: bool) -> None:
+    STATE_FILE.write_text(json.dumps({"restored": restored, "remote_present": remote_present}), encoding="utf-8")
+
+
+def _state_read() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def _sb_ready() -> bool:
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
-def _sb_download(dst: Path) -> bool:
-    """بيرجع True لو النسخة موجودة واتنزلت."""
+def _sb_download(dst: Path) -> tuple[bool, bool]:
+    """بيرجع (اتنزلت؟، في نسخة موجودة؟)."""
     status, body = _sb_call("GET", f"/storage/v1/object/{BUCKET}/{OBJECT}")
     if status == 200:
         dst.write_bytes(body)
-        return True
+        return True, True
     if status in (400, 404):
         log("مفيش نسخة في التخزين الخاص لسه")
-        return False
+        return False, False
     log(f"تنزيل النسخة الخاصة فشل: HTTP {status}")
-    return False
+    return False, True
 
 
-def _sb_upload(src: Path) -> bool:
+def _sb_upload(src: Path, target: str | None = None) -> bool:
     status, body = _sb_call(
         "POST",
-        f"/storage/v1/object/{BUCKET}/{OBJECT}",
+        f"/storage/v1/object/{BUCKET}/{target or OBJECT}",
         src.read_bytes(),
         {"Content-Type": "application/octet-stream", "x-upsert": "true"},
     )
@@ -127,15 +139,20 @@ def _supabase_restore() -> bool:
     DB.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         enc = Path(tmp) / "bot.db.enc"
-        if not _sb_download(enc):
+        downloaded, present = _sb_download(enc)
+        if not downloaded:
+            # مش هنرفع فوق أي نسخة موجودة لو مقدرناش ننزلها
+            _state_write(False, present)
             return False
         try:
             _openssl(True, enc, DB, _key_new())
         except subprocess.CalledProcessError as exc:
             DB.unlink(missing_ok=True)
             log(f"فك تشفير النسخة الخاصة فشل، هنبدأ بقاعدة بيانات فاضية: {str(exc)[:200]}")
+            _state_write(False, True)
             return False
     HASH_FILE.write_text(_sha(DB), encoding="utf-8")
+    _state_write(True, True)
     log(f"رجّعنا قاعدة البيانات من التخزين الخاص ({DB.stat().st_size} بايت)")
     return True
 
@@ -162,7 +179,15 @@ def _supabase_save() -> int:
                 log("مفيش تغيير في قاعدة البيانات")
                 return 0
             _openssl(False, snap, enc, _key_new())
-            if not _sb_upload(enc):
+            state = _state_read()
+            if not state.get("restored") and state.get("remote_present"):
+                # الاسترجاع فشل والنسخة الأصلية موجودة: منكتبش فوقها أبدًا
+                target = OBJECT + ".orphan"
+                log(f"الاسترجاع فشل، مش هنرفع فوق {OBJECT} — هنرفع نسخة منفصلة {target}")
+                ok = _sb_upload(enc, target)
+            else:
+                ok = _sb_upload(enc)
+            if not ok:
                 return 1
             HASH_FILE.write_text(digest, encoding="utf-8")
             log(f"اترفعت نسخة للتخزين الخاص ({DB.stat().st_size} بايت)")
