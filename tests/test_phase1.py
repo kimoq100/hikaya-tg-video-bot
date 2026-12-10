@@ -109,7 +109,7 @@ def main() -> None:
     # ١) القائمة الرئيسية فيها كل أقسام الوثيقة
     kb = menus.main_keyboard(is_admin=True)
     buttons = [b.text for row in kb.inline_keyboard for b in row]
-    check("القائمة فيها تحميل + ذكاء اصطناعي + سجل + إعدادات + لوحة المسؤول", len(buttons) == 5)
+    check("القائمة فيها تحميل + ذكاء اصطناعي + لوحة المسؤول", len(buttons) == 3)
     check("لوحة المسؤول ظاهرة للمسؤول", "لوحة تحكم المسؤول 🛠" in buttons)
     check("لوحة المسؤول مخفية عن غير المسؤول",
           all("لوحة تحكم" not in b.text for row in menus.main_keyboard(False).inline_keyboard for b in row))
