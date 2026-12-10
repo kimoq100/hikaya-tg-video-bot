@@ -50,10 +50,6 @@ async def on_callback(update, context) -> None:
         await edit(query, menus.SETTINGS_AR, menus.settings_keyboard())
         return
 
-    if data.startswith("soon:"):
-        await edit(query, menus.planned_text(data.split(":", 1)[1]), menus.back_keyboard("menu:main"))
-        return
-
     if data.startswith("dl:"):
         text = menus.FEATURE_TEXT.get(data)
         if text:
