@@ -1,1 +1,3 @@
 python-telegram-bot>=21.6,<23
+# Always the latest yt-dlp: site extractors change constantly.
+yt-dlp
