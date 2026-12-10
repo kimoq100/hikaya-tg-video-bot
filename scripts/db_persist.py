@@ -24,6 +24,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB = Path(os.getenv("BOT_DB_PATH", "data/bot.db"))
@@ -90,6 +91,14 @@ def _sb_call(method: str, path: str, data: bytes | None = None,
         return exc.code, exc.read()
     except Exception as exc:
         return 0, str(exc).encode()
+
+
+def _orphan_name() -> str:
+    """اسم ثابت لكل تشغيل، مختلف بين التشغيلات، عشان مفيش نسختين يكتبوا فوق بعض."""
+    run_id = os.getenv("GITHUB_RUN_ID", "").strip()
+    if not run_id:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
+    return f"{OBJECT}.orphan-run{run_id}"
 
 
 def _state_write(restored: bool, remote_present: bool) -> None:
@@ -180,13 +189,15 @@ def _supabase_save() -> int:
                 return 0
             _openssl(False, snap, enc, _key_new())
             state = _state_read()
-            if not state.get("restored") and state.get("remote_present"):
-                # الاسترجاع فشل والنسخة الأصلية موجودة: منكتبش فوقها أبدًا
-                target = OBJECT + ".orphan"
-                log(f"الاسترجاع فشل، مش هنرفع فوق {OBJECT} — هنرفع نسخة منفصلة {target}")
-                ok = _sb_upload(enc, target)
-            else:
+            # ممنوع نكتب فوق النسخة الأصلية إلا لو اتأكدنا إنها اترجعت فعلًا
+            # أو إننا متأكدين إن مفيش نسخة موجودة أصلًا. أي حالة مش معروفة = منكتبش فوقها.
+            safe_to_overwrite = bool(state.get("restored")) or state.get("remote_present") is False
+            if safe_to_overwrite:
                 ok = _sb_upload(enc)
+            else:
+                target = _orphan_name()
+                log(f"مش هنرفع فوق {OBJECT} (الاسترجاع مش مؤكد) — هنرفع نسخة منفصلة {target}")
+                ok = _sb_upload(enc, target)
             if not ok:
                 return 1
             HASH_FILE.write_text(digest, encoding="utf-8")
