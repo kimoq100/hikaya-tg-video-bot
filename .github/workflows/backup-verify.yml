@@ -1,0 +1,23 @@
+name: backup-verify
+
+# فحص النسخة الخاصة: بتنزل وتتفك بمفتاح DB_KEY وسليمة؟ قراءة بس، مش بترفع ولا بتمسح.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the private backup
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
+        run: python scripts/backup_verify.py
