@@ -44,12 +44,20 @@ HELLO = (
 
 START_AR = "أهلاً كريم 👋\nاختار من تحت، أو ابعتلي اللينك على طول."
 
-MENU_DOWNLOAD_AR = (
-    "ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك، وأنا أرجّعلك الفيديو ملف.\n"
-    "مثال: https://www.tiktok.com/@user/video/1234567890"
-)
+# One button per feature that actually exists, plus the YouTube note.
+MENU = [
+    ("تحميل من تيك توك", "menu:tiktok"),
+    ("تحميل من إنستجرام", "menu:instagram"),
+    ("تحميل من فيسبوك", "menu:facebook"),
+    ("يوتيوب؟", "menu:youtube"),
+]
 
-MENU_YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس."
+MENU_TEXT = {
+    "menu:tiktok": "ابعتلي لينك تيك توك وأنا أرجّعلك الفيديو ملف.",
+    "menu:instagram": "ابعتلي لينك إنستجرام (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
+    "menu:facebook": "ابعتلي لينك فيسبوك (ريل أو فيديو) وأنا أرجّعلك الفيديو ملف.",
+    "menu:youtube": "يوتيوب مش مدعوم هنا 🙏 التحميل شغال على تيك توك وإنستجرام وفيسبوك بس.",
+}
 
 YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
 DOWNLOADING_AR = "بجيب الفيديو... ⏳"
@@ -77,8 +85,7 @@ class TooBig(Exception):
 
 def menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("تحميل فيديو 📥", callback_data="menu:download")],
-        [InlineKeyboardButton("يوتيوب؟ 🚫", callback_data="menu:youtube")],
+        [InlineKeyboardButton(label, callback_data=data)] for label, data in MENU
     ])
 
 
@@ -234,7 +241,9 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer(config.NOT_ALLOWED_AR, show_alert=True)
         return
     await query.answer()
-    text = MENU_YOUTUBE_AR if query.data == "menu:youtube" else MENU_DOWNLOAD_AR
+    text = MENU_TEXT.get(query.data or "")
+    if not text:
+        return
     await query.message.reply_text(text, reply_markup=menu_keyboard())
 
 
