@@ -16,7 +16,6 @@ DOWNLOAD_AR = "تحميل من فين؟"
 AI_AR = "ابعتلي سؤالك وأنا أرد عليك 🤖\nاختيارات تحت لو حبيت."
 RESET_AR = "تم، بدأنا من الأول ✅"
 CHATS_AR = "سجل المحادثات 💬\nدوس على أي محادثة تفتحها، أو ابدأ واحدة جديدة."
-SETTINGS_AR = "الإعدادات ⚙️"
 
 YOUTUBE_AR = "يوتيوب مش مدعوم هنا 🙏 ابعتلي لينك تيك توك أو إنستجرام أو فيسبوك بس."
 DOWNLOADING_AR = "بجيب الفيديو... ⏳"
@@ -59,7 +58,6 @@ def welcome_text() -> str:
 def main_keyboard(is_admin: bool) -> InlineKeyboardMarkup:
     rows = [
         [_btn("تحميل الفيديوهات 📥", "menu:dl"), _btn("الذكاء الاصطناعي 🤖", "menu:ai")],
-        [_btn("سجل المحادثات 💬", "chat:list"), _btn("الإعدادات ⚙️", "menu:settings")],
     ]
     if is_admin:
         rows.append([_btn("لوحة تحكم المسؤول 🛠", "adm:home")])
@@ -76,14 +74,6 @@ def ai_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [_btn("محادثة جديدة ✨", "chat:new"), _btn("سجل المحادثات 💬", "chat:list")],
         [_btn("مسح ذاكرة المحادثة 🧹", "chat:reset"), _btn("الموديل 🤖", "model:show")],
-        [_btn("رجوع ↩️", "menu:main")],
-    ])
-
-
-def settings_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [_btn("الموديل 🤖", "model:show"), _btn("مسح ذاكرة المحادثة 🧹", "chat:reset")],
-        [_btn("سجل المحادثات 💬", "chat:list")],
         [_btn("رجوع ↩️", "menu:main")],
     ])
 
